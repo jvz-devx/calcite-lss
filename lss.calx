@@ -18,20 +18,26 @@ import calcite.{
     AsyncOp,
     BlockPos,
     CALL_KIND_ASYNC,
+    CALL_KIND_EVENT,
     CALL_KIND_MESSAGE,
     Chunk,
     Connection,
+    DATA_OWNER_GLOBAL,
+    EVENT_TICK_END,
     GAME_MODE_SPECTATOR,
     GlobalCtx,
     HEIGHTMAP_WORLD_SURFACE,
+    LIFETIME_SESSION,
     LOG_LEVEL_INFO,
     LOG_LEVEL_WARN,
     MESSAGE_TARGET_PLAYER,
     NetCtx,
+    PRIORITY_OBSERVE,
     PROTOCOL_STATE_PLAY,
     Player,
     RegionCtx,
     STATUS_BUDGET_EXCEEDED,
+    STATUS_DENIED,
     STATUS_NOT_FOUND,
     STATUS_OUT_OF_REGION,
     STATUS_STALE_HANDLE,
@@ -46,6 +52,7 @@ import calcite.kit.{
     SqlValue,
     Text,
     To,
+    from_bytes,
     result,
     sql,
     to_bytes,
@@ -109,6 +116,13 @@ const SQL_CB_REGION_SUMMARY: u32 = 1004
 const SQL_CB_CLEAR_CACHE: u32 = 1005
 const SQL_CB_DIAG_COUNT: u32 = 1006
 const SQL_CB_PREGEN_BARRIER: u32 = 1007
+const SQL_CB_PREGEN_TILE_CHECK: u32 = 1008
+
+const PREGEN_SCAN_KEY: str = "lss_pregen_scan"
+const PREGEN_PHASE_LOADING: i32 = 0
+const PREGEN_PHASE_CHECKING: i32 = 1
+const PREGEN_PHASE_SCANNING: i32 = 2
+const PREGEN_PHASE_VERIFIED: i32 = 3
 
 const SQL_LOOKUP_BATCH_LIMIT: usize = 64
 const SCRATCH_CHUNK_LEN: u32 = 65536
@@ -124,6 +138,7 @@ pub struct LssPlugin {
     global_state: GlobalState
     net_bridge: NetBridge
     sql_bridge: SqlBridge
+    pregen_scan_bridge: PregenScanBridge
     lsslod: Lsslod
     msg_net_payload: NetPayloadMsg
     msg_dirty_mark: DirtyMarkMsg
@@ -300,6 +315,12 @@ pub struct FarPlayerSample {
     pub roster_index: i32
 }
 
+@nbt
+pub struct PregenScanReq {
+    pub dim: String
+    pub chunks: List<i64>
+}
+
 @session(per: Owner.Global)
 pub struct GlobalState {
     pub schema_initialized: bool = false
@@ -322,7 +343,11 @@ pub struct GlobalState {
     pub pregen_tile_total: i64 = 0
     pub pregen_chunks_done: i64 = 0
     pub pregen_chunks_total: i64 = 0
+    pub pregen_chunks_missed: i64 = 0
+    pub pregen_tile_missed: i64 = 0
     pub pregen_inflight: bool = false
+    pub pregen_tile_phase: i32 = 0
+    pub pregen_scan_attempts: i32 = 0
     pub pregen_tx_open: bool = false
     pub pregen_waiting_sql: bool = false
     pub pregen_sql_ticks: i32 = 0
@@ -510,6 +535,68 @@ impl Part for SqlBridge {
             return some(0)
         }
 
+        if cb == SQL_CB_PREGEN_TILE_CHECK {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                let ok(r) = result(ctx, op) else return some(0)
+                if let ok(gs_val) = GlobalState.of(ctx) {
+                    var gs = gs_val
+                    if not gs.pregen_active or not gs.pregen_inflight or gs.pregen_tile_phase != PREGEN_PHASE_CHECKING {
+                        return some(0)
+                    }
+                    var present = LinkedMap<i64, bool>()
+                    if r.ok {
+                        for row in r.rows {
+                            if row.len() >= 2 {
+                                if let (SqlValue.Int(cx), SqlValue.Int(cz)) = (row[0].copy(), row[1].copy()) {
+                                    present.insert(pack_position(i32.wrap(cx), i32.wrap(cz)), true)
+                                }
+                            }
+                        }
+                    }
+                    var missing = List<i64>()
+                    var cz = gs.pregen_win_z0
+                    while cz <= gs.pregen_win_z1 {
+                        var cx = gs.pregen_win_x0
+                        while cx <= gs.pregen_win_x1 {
+                            let packed = pack_position(cx, cz)
+                            if not present.contains(packed) {
+                                missing.push(packed)
+                            }
+                            cx += 1
+                        }
+                        cz += 1
+                    }
+                    if missing.is_empty() {
+                        clear_pregen_scan(ctx)
+                        gs.pregen_tile_missed = 0i64
+                        gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
+                        gs.pregen_sql_ticks = 0
+                    } else if gs.pregen_scan_attempts < 3 {
+                        let req = PregenScanReq {
+                            dim: gs.pregen_dim.copy(),
+                            chunks: missing,
+                        }
+                        if let err(_) = ctx.data_write(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_SCAN_KEY), to_bytes(req.to_nbt())) {}
+                        gs.pregen_scan_attempts += 1
+                        gs.pregen_tile_phase = PREGEN_PHASE_SCANNING
+                        gs.pregen_win_ticks = 0
+                        gs.pregen_sql_ticks = 0
+                    } else {
+                        clear_pregen_scan(ctx)
+                        let missed_n = i64.wrap(missing.len())
+                        gs.pregen_tile_missed = missed_n
+                        gs.pregen_chunks_missed += missed_n
+                        gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
+                        gs.pregen_sql_ticks = 0
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen tile [{gs.pregen_win_x0},{gs.pregen_win_z0}]..[{gs.pregen_win_x1},{gs.pregen_win_z1}] still missing {missed_n} chunks after 3 scan attempts") {}
+                    }
+                    if let err(_) = gs.put(ctx) {}
+                }
+            }
+            return some(0)
+        }
+
         if cb == SQL_CB_CLEAR_CACHE {
             if scope == 2u64 {
                 let ctx = GlobalCtx { token: token }
@@ -563,6 +650,73 @@ impl Part for SqlBridge {
 
         return none
     }
+}
+
+// ---- Direct Pregen Region Scanner (EVENT_TICK_END across all active regions) -
+// When /lsslod pregen visits chunks that are already loaded in memory (e.g. around
+// online players or after /lsslod clearcache), forceload does not re-fire chunk_load.
+// After checking lod_columns for missing chunks in the current 3x3 tile, GlobalCtx
+// writes a tiny session record (`PREGEN_SCAN_KEY`). At the end of that tick:
+//   1. Every active RegionCtx (player regions and ticket-only forceload regions) runs
+//      EVENT_TICK_END (scope == 1) and directly caches any missing chunks it owns.
+//   2. GlobalCtx runs EVENT_TICK_END (scope == 2) right after and removes the record,
+//      so each missing chunk is encoded once and idle ticks cost a single empty read.
+
+pub struct PregenScanBridge {}
+
+impl Part for PregenScanBridge {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.event_subscribe(EVENT_TICK_END, PRIORITY_OBSERVE)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = data
+        if kind != CALL_KIND_EVENT or u32.wrap(target) != EVENT_TICK_END {
+            return none
+        }
+        let scope = (token >> 56u64) & 0xFu64
+        if scope == 1u64 {
+            let ctx = RegionCtx { token: token }
+            let ok(raw) = ctx.data_read(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_SCAN_KEY)) else return some(0)
+            if raw.is_empty() {
+                return some(0)
+            }
+            let ok(tag) = from_bytes(raw) else return some(0)
+            let ok(req) = PregenScanReq.from_nbt(tag) else return some(0)
+            let ok(world) = ctx.world_by_name(req.dim.copy()) else return some(0)
+            let now_sec = match ctx.server_now_millis() {
+                ok(ms) => ms / 1000i64,
+                err(_) => 0i64,
+            }
+            let (min_sy, max_sy) = section_y_bounds_for(req.dim.copy())
+            for packed in req.chunks {
+                let cx = unpack_x(packed)
+                let cz = unpack_z(packed)
+                let ok(chunk) = ctx.chunk_at(world, cx, cz) else continue
+                let ok(some(nbt_bytes)) = read_chunk_nbt_bytes(ctx, chunk) else continue
+                let ok(some((_, _, v20))) = transcode_chunk_nbt_to_v20_with_coords(nbt_bytes, min_sy, max_sy) else continue
+                if let err(err_sql) = cache_v20_column_sql(ctx, req.dim.copy(), cx, cz, now_sec, v20) {
+                    if err_sql.code != STATUS_BUDGET_EXCEEDED and err_sql.code != STATUS_DENIED {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen direct cache write failed for ({cx},{cz}) code={err_sql.code}") {}
+                    }
+                }
+            }
+            return some(0)
+        }
+        if scope == 2u64 {
+            let ctx = GlobalCtx { token: token }
+            let ok(raw) = ctx.data_read(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_SCAN_KEY)) else return some(0)
+            if not raw.is_empty() {
+                if let err(_) = ctx.data_remove(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_SCAN_KEY)) {}
+            }
+            return some(0)
+        }
+        return some(0)
+    }
+}
+
+fn clear_pregen_scan(ctx: GlobalCtx) {
+    if let err(_) = ctx.data_remove(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_SCAN_KEY)) {}
 }
 
 // ---- Chunk NBT Reading & SQLite Caching Helpers -----------------------------
@@ -1081,7 +1235,7 @@ pub fn on_chunk_load(ctx: RegionCtx, e: Event) ! AbiError {
     let ok(some((cx, cz, v20))) = transcode_chunk_nbt_to_v20_with_coords(raw_nbt, min_sy, max_sy) else return
     let now_sec = (try ctx.server_now_millis()) / 1000i64
     if let err(err_sql) = cache_v20_column_sql(ctx, dim, cx, cz, now_sec, v20) {
-        if err_sql.code != STATUS_BUDGET_EXCEEDED {
+        if err_sql.code != STATUS_BUDGET_EXCEEDED and err_sql.code != STATUS_DENIED {
             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: cache write failed for ({cx},{cz}) code={err_sql.code}") {}
         }
     }
@@ -1547,6 +1701,26 @@ fn pregen_window_ready(ctx: GlobalCtx, world: World, x0: i32, z0: i32, x1: i32, 
     return true
 }
 
+fn queue_pregen_tile_check(ctx: GlobalCtx, gs: mut GlobalState) {
+    if let ok(_) = sql(
+        ctx,
+        String("SELECT cx, cz FROM lod_columns WHERE dim = ?1 AND cx >= ?2 AND cx <= ?3 AND cz >= ?4 AND cz <= ?5"),
+        [
+            SqlValue.Text(gs.pregen_dim.copy()),
+            SqlValue.Int(i64(gs.pregen_win_x0)),
+            SqlValue.Int(i64(gs.pregen_win_x1)),
+            SqlValue.Int(i64(gs.pregen_win_z0)),
+            SqlValue.Int(i64(gs.pregen_win_z1)),
+        ],
+        SQL_CB_PREGEN_TILE_CHECK,
+    ) {
+        gs.pregen_tile_phase = PREGEN_PHASE_CHECKING
+        gs.pregen_sql_ticks = 0
+    } else {
+        gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
+    }
+}
+
 @every(ticks: 2)
 pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     var gs = try GlobalState.of(ctx)
@@ -1555,10 +1729,12 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     }
     let cfg = try Config.get(ctx)
     if not cfg.enabled {
+        clear_pregen_scan(ctx)
         release_pregen_window(ctx, mut gs)
         commit_pregen_tx(ctx, mut gs)
         gs.pregen_active = false
         gs.pregen_waiting_sql = false
+        gs.pregen_tile_phase = PREGEN_PHASE_LOADING
         try gs.put(ctx)
         if let err(_) = ctx.log(LOG_LEVEL_WARN, String("lss: pregen paused because enabled=false")) {}
         return
@@ -1566,10 +1742,12 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     let world = match ctx.world_by_name(gs.pregen_dim.copy()) {
         ok(w) => w,
         err(e) => {
+            clear_pregen_scan(ctx)
             release_pregen_window(ctx, mut gs)
             commit_pregen_tx(ctx, mut gs)
             gs.pregen_active = false
             gs.pregen_waiting_sql = false
+            gs.pregen_tile_phase = PREGEN_PHASE_LOADING
             try gs.put(ctx)
             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; world {gs.pregen_dim} unavailable (code={e.code})") {}
             return
@@ -1591,18 +1769,61 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     }
 
     if gs.pregen_inflight {
-        gs.pregen_win_ticks += 1
-        let ready = gs.pregen_win_ticks >= 2 and
-            pregen_window_ready(ctx, world, gs.pregen_win_x0, gs.pregen_win_z0, gs.pregen_win_x1, gs.pregen_win_z1)
-        let timed_out = gs.pregen_win_ticks >= 100
-        if not ready and not timed_out {
+        if gs.pregen_tile_phase == PREGEN_PHASE_LOADING {
+            gs.pregen_win_ticks += 1
+            let ready = gs.pregen_win_ticks >= 2 and
+                pregen_window_ready(ctx, world, gs.pregen_win_x0, gs.pregen_win_z0, gs.pregen_win_x1, gs.pregen_win_z1)
+            let timed_out = gs.pregen_win_ticks >= 100
+            if not ready and not timed_out {
+                try gs.put(ctx)
+                return
+            }
+            // Verify every chunk in this tile actually has a row in lod_columns before counting
+            // or releasing forceload; already-loaded chunks (e.g. around online players) will be
+            // directly scanned via EVENT_TICK_END in their owning RegionCtx.
+            queue_pregen_tile_check(ctx, mut gs)
             try gs.put(ctx)
             return
         }
+
+        if gs.pregen_tile_phase == PREGEN_PHASE_CHECKING {
+            gs.pregen_sql_ticks += 1
+            if gs.pregen_sql_ticks < 200 {
+                try gs.put(ctx)
+                return
+            }
+            // Safety valve after 20s if SQL callback was dropped
+            gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
+            gs.pregen_sql_ticks = 0
+        }
+
+        if gs.pregen_tile_phase == PREGEN_PHASE_SCANNING {
+            gs.pregen_win_ticks += 1
+            let pending_scan = match ctx.data_read(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_SCAN_KEY)) {
+                ok(b) => not b.is_empty(),
+                err(_) => false,
+            }
+            if pending_scan and gs.pregen_win_ticks < 5 {
+                try gs.put(ctx)
+                return
+            }
+            if pending_scan {
+                clear_pregen_scan(ctx)
+            }
+            queue_pregen_tile_check(ctx, mut gs)
+            try gs.put(ctx)
+            return
+        }
+
+        // PREGEN_PHASE_VERIFIED: all chunks in this tile are verified in lod_columns (or safety valve tripped).
         let tile_chunks = i64(gs.pregen_win_x1 - gs.pregen_win_x0 + 1) * i64(gs.pregen_win_z1 - gs.pregen_win_z0 + 1)
+        let verified_chunks = (tile_chunks - gs.pregen_tile_missed).max(0i64)
         release_pregen_window(ctx, mut gs)
         commit_pregen_tx(ctx, mut gs)
-        gs.pregen_chunks_done += tile_chunks
+        gs.pregen_chunks_done += verified_chunks
+        gs.pregen_tile_missed = 0i64
+        gs.pregen_tile_phase = PREGEN_PHASE_LOADING
+        gs.pregen_scan_attempts = 0
         gs.pregen_tile_cursor += 1i64
         // Enqueue FIFO SQLite barrier (also refreshes storeRows!) and wait for the tile COMMIT to finish.
         if let ok(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_PREGEN_BARRIER) {
@@ -1631,32 +1852,38 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         let bz1 = z1 * 16
         let cmd = "execute in {gs.pregen_dim} run forceload add {bx0} {bz0} {bx1} {bz1}"
         if let err(e) = ctx.command_run_console(cmd) {
+            clear_pregen_scan(ctx)
             gs.pregen_active = false
             try gs.put(ctx)
             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; console forceload failed (code={e.code}, grant `console` in capabilities.toml if require-trusted-plugins=true)") {}
             return
         }
-        // Batch all chunk_load INSERTs for this tile inside one SQLite transaction (1 commit instead of N fsyncs).
+        // Batch all chunk_load / direct-scan INSERTs for this tile inside one SQLite transaction (1 commit instead of N fsyncs).
         if not gs.pregen_tx_open {
             if let ok(_) = sql(ctx, String("BEGIN IMMEDIATE"), [], SQL_CB_UPSERT) {
                 gs.pregen_tx_open = true
             }
         }
         gs.pregen_inflight = true
+        gs.pregen_tile_phase = PREGEN_PHASE_LOADING
+        gs.pregen_scan_attempts = 0
+        gs.pregen_tile_missed = 0i64
         gs.pregen_win_x0 = x0
         gs.pregen_win_z0 = z0
         gs.pregen_win_x1 = x1
         gs.pregen_win_z1 = z1
         gs.pregen_win_ticks = 0
     } else {
+        clear_pregen_scan(ctx)
         gs.pregen_active = false
         gs.pregen_waiting_sql = false
+        gs.pregen_tile_phase = PREGEN_PHASE_LOADING
         gs.pregen_last_log_ms = now_ms
         try gs.put(ctx)
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
         let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
         let rate = gs.pregen_chunks_done / elapsed_s.max(1i64)
-        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: {gs.pregen_chunks_done}/{gs.pregen_chunks_total} chunks (r={gs.pregen_radius}) in {elapsed_s}s (~{rate} chunks/s, storeRows={gs.last_diag_store_rows})") {}
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: {gs.pregen_chunks_done}/{gs.pregen_chunks_total} chunks (r={gs.pregen_radius}, missed={gs.pregen_chunks_missed}) in {elapsed_s}s (~{rate} chunks/s, storeRows={gs.last_diag_store_rows})") {}
         return
     }
 
@@ -1724,10 +1951,14 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
             let done = gs.pregen_chunks_done
             let total = gs.pregen_chunks_total
             let dim = gs.pregen_dim.copy()
+            clear_pregen_scan(ctx)
             release_pregen_window(ctx, mut gs)
             commit_pregen_tx(ctx, mut gs)
             gs.pregen_active = false
             gs.pregen_waiting_sql = false
+            gs.pregen_tile_phase = PREGEN_PHASE_LOADING
+            gs.pregen_scan_attempts = 0
+            gs.pregen_tile_missed = 0i64
             gs.pregen_sql_ticks = 0
             if let err(e) = gs.put(ctx) {
                 fail Text.plain("LSS pregen stop error: {e.code}")
@@ -1767,6 +1998,7 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
         let chunk_side = 2i64 * i64(radius) + 1i64
         let chunk_total = chunk_side * chunk_side
 
+        clear_pregen_scan(ctx)
         gs.pregen_active = true
         gs.pregen_dim = dim.copy()
         gs.pregen_center_x = 0
@@ -1777,7 +2009,11 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
         gs.pregen_tile_total = tile_total
         gs.pregen_chunks_done = 0i64
         gs.pregen_chunks_total = chunk_total
+        gs.pregen_chunks_missed = 0i64
+        gs.pregen_tile_missed = 0i64
         gs.pregen_inflight = false
+        gs.pregen_tile_phase = PREGEN_PHASE_LOADING
+        gs.pregen_scan_attempts = 0
         gs.pregen_tx_open = false
         gs.pregen_waiting_sql = false
         gs.pregen_sql_ticks = 0

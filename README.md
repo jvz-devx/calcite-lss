@@ -48,7 +48,7 @@ grant = ["modded_clients", "console"]
 | `/lsslod diag` (`/vsslod diag`) | `lss.admin` (OP) | Show config, protocol version, pregen status, dirty queue, and SQLite row count |
 | `/lsslod stats` (`/vsslod stats`) | `lss.admin` (OP) | Show diagnostic & transfer overview |
 | `/lsslod reload` (`/vsslod reload`) | `lss.admin` (OP) | Push updated `lss:session_config` to all connected clients |
-| `/lsslod clearcache` (`/vsslod clearcache`) | `lss.admin` (OP) | Wipe SQLite `lod_columns` and `region_stamps` cache |
+| `/lsslod clearcache` (`/vsslod clearcache`) | `lss.admin` (OP) | Wipe SQLite `lod_columns` cache |
 | `/lsslod help` | `lss.admin` (OP) | Show command usage |
 
 Additional permissions:
@@ -81,7 +81,7 @@ cache_on_chunk_load = true
 pregen_tile_size = 3
 ```
 
-`/lsslod pregen <radius> [dim]` slides a non-overlapping `3x3`-chunk `forceload` window outward in spiral order, waits for all chunks in the tile and a FIFO SQLite commit barrier before advancing, and immediately releases each window when done (and on `/lsslod pregen stop`).
+`/lsslod pregen <radius> [dim]` slides a non-overlapping `3x3`-chunk `forceload` window outward in spiral order, verifies every chunk in the tile has a row in `lod_columns` (directly scanning already-loaded chunks in their owning region on `EVENT_TICK_END`, e.g. around online players or after `/lsslod clearcache`), waits for a batched FIFO SQLite commit barrier before advancing, and immediately releases each window when done (and on `/lsslod pregen stop`).
 
 ## Building & Testing
 

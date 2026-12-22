@@ -36,9 +36,8 @@ import calcite.{
     STATUS_STALE_HANDLE,
     World,
 }
-import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, session}
+import calcite.attrs.{Access, Owner, Priority, command, config, every, message, nbt, on, permission, plugin, session}
 import calcite.kit.{
-    CommandInput,
     Delivery,
     Event,
     IoResult,
@@ -46,11 +45,6 @@ import calcite.kit.{
     SqlValue,
     Text,
     To,
-    arg_spec,
-    arg_text,
-    command_spec,
-    is_command,
-    reply,
     result,
     sql,
     to_bytes,
@@ -129,7 +123,7 @@ pub struct LssPlugin {
     global_state: GlobalState
     net_bridge: NetBridge
     sql_bridge: SqlBridge
-    commands: Commands
+    lsslod: Lsslod
     msg_net_payload: NetPayloadMsg
     msg_dirty_mark: DirtyMarkMsg
     msg_dirty_push: DirtyPushMsg
@@ -1436,63 +1430,41 @@ fn handle_far_frame_push(ctx: RegionCtx, m: FarFramePushMsg) ! AbiError {
 
 // ---- Commands (/lsslod and /vsslod) -----------------------------------------
 
-pub struct Commands {}
-
-impl Part for Commands {
-    fn part_load(ctx: GlobalCtx) ! AbiError {
-        let sub_arg = arg_spec("sub", "word", LinkedMap<String, Tag>(), false)
-        for name in ["lsslod", "vsslod"] {
-            _ = try ctx.command_register(command_spec([String(name)], [sub_arg.copy()], 0, "lss.admin", "global"))
-        }
+@command("lsslod", aliases: "vsslod", requires: "lss.admin")
+pub fn lsslod(ctx: GlobalCtx, sub: String?) -> Text ! Text {
+    let action = sub.copy() ?? String("help")
+    let cfg = match Config.get(ctx) {
+        ok(c) => c,
+        err(e) => fail Text.plain("LSS config error: {e.code}"),
     }
-
-    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        _ = target
-        if not is_command(kind) {
-            return none
-        }
-        let ok(cmd) = CommandInput.read(data) else return none
-        if cmd.command != "lsslod" and cmd.command != "vsslod" {
-            return none
-        }
-        let sub = match arg_text(cmd, "sub") {
-            ok(opt) => opt ?? String("help"),
-            err(_) => String("help"),
-        }
-        let ctx = GlobalCtx { token: token }
-        if let err(e) = run_command_global(ctx, sub) {
-            return some(e.code)
-        }
-        return some(0)
+    let gs = match GlobalState.of(ctx) {
+        ok(s) => s,
+        err(e) => fail Text.plain("LSS state error: {e.code}"),
     }
-}
-
-fn format_help() -> Text {
-    return Text.plain("LSS v0.1.0 (Voxy / LOD Server Support protocol v20): /lsslod <stats|diag|reload|clearcache|help>")
-}
-
-fn run_command_global(ctx: GlobalCtx, sub: String) ! AbiError {
-    let cfg = try Config.get(ctx)
-    let gs = try GlobalState.of(ctx)
-    if sub == "diag" or sub == "stats" {
+    if action == "diag" or action == "stats" {
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
         let msg = "LSS diag: enabled={cfg.enabled} proto=v{PROTOCOL_VERSION} dataVersion={SERVER_DATA_VERSION} dist(OW={cfg.lod_distance_overworld},N={cfg.lod_distance_nether},E={cfg.lod_distance_end}) zstd={cfg.zstd_columns} gen={cfg.generation_enabled} farPlayers={cfg.far_players_mode} dirtyQueued={gs.dirty_queue.len()} dirtyBroadcasts={gs.total_dirty_broadcasts} storeRows={gs.last_diag_store_rows}"
-        try reply(ctx, Text.plain(msg), false)
-        return
+        return Text.plain(msg)
     }
-    if sub == "reload" {
-        for info in try ctx.server_players() {
+    if action == "reload" {
+        let players = match ctx.server_players() {
+            ok(p) => p,
+            err(e) => fail Text.plain("LSS reload error: {e.code}"),
+        }
+        for info in players {
             let p = Player { raw: info.player }
             if let err(_) = (ReloadPushMsg { player: p.raw }).send(ctx, To.Player(p), Delivery {}) {}
         }
-        try reply(ctx, Text.plain("LSS: pushed updated session config to all online players."), false)
-        return
+        return Text.plain("LSS: pushed updated session config to all online players.")
     }
-    if sub == "clearcache" {
-        _ = try sql(ctx, String("DELETE FROM lod_columns"), [], SQL_CB_CLEAR_CACHE)
-        _ = try sql(ctx, String("DELETE FROM region_stamps"), [], SQL_CB_CLEAR_CACHE)
-        try reply(ctx, Text.plain("LSS: queued SQLite LOD cache wipe."), false)
-        return
+    if action == "clearcache" {
+        if let err(e) = sql(ctx, String("DELETE FROM lod_columns"), [], SQL_CB_CLEAR_CACHE) {
+            fail Text.plain("LSS clearcache error: {e.code}")
+        }
+        if let err(e) = sql(ctx, String("DELETE FROM region_stamps"), [], SQL_CB_CLEAR_CACHE) {
+            fail Text.plain("LSS clearcache error: {e.code}")
+        }
+        return Text.plain("LSS: queued SQLite LOD cache wipe.")
     }
-    try reply(ctx, format_help(), false)
+    return Text.plain("LSS v0.1.0 (Voxy / LOD Server Support protocol v20): /lsslod <stats|diag|reload|clearcache|help>")
 }

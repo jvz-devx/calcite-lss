@@ -427,12 +427,49 @@ struct ParsedNbtSection {
 }
 
 fn parse_nbt_block_palette_entry(entry: Tag) -> (String, bool, bool) ! WireError {
-    let Tag.Compound(m) = entry else fail WireError.Malformed(String("block palette entry is not compound"))
-    let name_tag = m.find(String("Name")) else fail WireError.Malformed(String("block palette entry missing Name"))
-    let raw_name = tag_as_string(name_tag) else fail WireError.Malformed(String("block Name not string"))
+    // Minecraft 26.4 default block states may be encoded directly as TAG_String,
+    // or wrapped in `{ "": TAG_String }` inside a heterogeneous compound palette list.
+    if let Tag.String(raw_name) = entry {
+        let name = normalize_namespaced(raw_name)
+        let props = SortedMap<String, String>()
+        let air = is_air_block(name.copy())
+        let fluid = is_fluid_state(name.copy(), props.copy())
+        let ident = try canonical_block_state(name, props)
+        return (ident, air, fluid)
+    }
+    let Tag.Compound(m) = entry else fail WireError.Malformed(String("block palette entry is not compound or string"))
+    if let wrapped = m.find(String("")) {
+        if let Tag.String(raw_name) = wrapped {
+            let name = normalize_namespaced(raw_name)
+            let props = SortedMap<String, String>()
+            let air = is_air_block(name.copy())
+            let fluid = is_fluid_state(name.copy(), props.copy())
+            let ident = try canonical_block_state(name, props)
+            return (ident, air, fluid)
+        }
+    }
+    // Support both MC 26.4 (`id` / `properties`) and pre-26.4 (`Name` / `Properties`).
+    var raw_name_opt: String? = none
+    if let id_tag = m.find(String("id")) {
+        raw_name_opt = tag_as_string(id_tag)
+    }
+    if raw_name_opt == none {
+        if let name_tag = m.find(String("Name")) {
+            raw_name_opt = tag_as_string(name_tag)
+        }
+    }
+    let raw_name = raw_name_opt else fail WireError.Malformed(String("block palette entry missing id/Name"))
     let name = normalize_namespaced(raw_name)
     var props = SortedMap<String, String>()
-    if let p_tag = m.find(String("Properties")) {
+    if let p_tag = m.find(String("properties")) {
+        if let Tag.Compound(pm) = p_tag {
+            for (k, v) in pm {
+                if let vs = tag_as_string(v) {
+                    props.insert(k.copy(), vs)
+                }
+            }
+        }
+    } else if let p_tag = m.find(String("Properties")) {
         if let Tag.Compound(pm) = p_tag {
             for (k, v) in pm {
                 if let vs = tag_as_string(v) {
@@ -473,7 +510,16 @@ fn parse_nbt_biomes(sec_map: LinkedMap<String, Tag>, primary_key: str) -> (i32, 
     var pal = List<String>()
     pal.reserve(pal_list.len())
     for item in pal_list {
-        let s = tag_as_string(item) ?? String("minecraft:plains")
+        var s = String("minecraft:plains")
+        if let direct = tag_as_string(item) {
+            s = direct
+        } else if let Tag.Compound(bm_wrap) = item {
+            if let inner = bm_wrap.find(String("")) {
+                if let wrapped = tag_as_string(inner) {
+                    s = wrapped
+                }
+            }
+        }
         pal.push(normalize_namespaced(s))
     }
     if pal.len() == 1 {

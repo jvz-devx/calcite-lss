@@ -388,6 +388,82 @@ fn test_v20_transcode_and_zstd() {
     assert_true(decompressed == v20_64, "pkt decompressed matches v20")
 }
 
+fn test_mc_26_4_palette_encoding() {
+    // MC 26.4 BlockState.CODEC: default states as TAG_String (or `{ "": TAG_String }` in
+    // heterogeneous lists) and non-default states as `{ id, properties }`.
+    var block_vals = List<i32>()
+    for i in 0..4096 {
+        if i < 2000 {
+            block_vals.push(0)
+        } else if i < 2100 {
+            block_vals.push(1)
+        } else {
+            block_vals.push(2)
+        }
+    }
+    let ok(block_longs) = pack_simple_bits(block_vals, 4) else panic("pack blocks")
+
+    var p_stone = LinkedMap<String, Tag>()
+    p_stone.insert(String(""), Tag.String(String("minecraft:stone")))
+    var p_water_props = LinkedMap<String, Tag>()
+    p_water_props.insert(String("level"), Tag.String(String("0")))
+    var p_water = LinkedMap<String, Tag>()
+    p_water.insert(String("id"), Tag.String(String("minecraft:water")))
+    p_water.insert(String("properties"), Tag.Compound(p_water_props))
+    var p_air = LinkedMap<String, Tag>()
+    p_air.insert(String(""), Tag.String(String("minecraft:air")))
+
+    var bs = LinkedMap<String, Tag>()
+    bs.insert(String("palette"), Tag.List([Tag.Compound(p_stone), Tag.Compound(p_water), Tag.Compound(p_air)]))
+    bs.insert(String("data"), Tag.LongArray(block_longs))
+
+    var bio = LinkedMap<String, Tag>()
+    bio.insert(String("palette"), Tag.List([Tag.String(String("minecraft:plains")), Tag.String(String("minecraft:forest"))]))
+    var bvals = List<i32>()
+    for cell in 0..64 {
+        let qx = cell & 3
+        bvals.push(if qx >= 2 { 1 } else { 0 })
+    }
+    let ok(blongs) = pack_simple_bits(bvals, 1) else panic("pack 64 biomes")
+    bio.insert(String("data"), Tag.LongArray(blongs))
+
+    var sky = List<i8>()
+    for _ in 0..2048 {
+        sky.push(-1i8)
+    }
+
+    var sec0 = LinkedMap<String, Tag>()
+    sec0.insert(String("Y"), Tag.Byte(0i8))
+    sec0.insert(String("block_states"), Tag.Compound(bs))
+    sec0.insert(String("biomes"), Tag.Compound(bio))
+    sec0.insert(String("SkyLight"), Tag.ByteArray(sky.copy()))
+
+    // Homogeneous single-entry TAG_String palette (MC 26.4 all-air section)
+    var air_bs = LinkedMap<String, Tag>()
+    air_bs.insert(String("palette"), Tag.List([Tag.String(String("minecraft:air"))]))
+    var bio_plain = LinkedMap<String, Tag>()
+    bio_plain.insert(String("palette"), Tag.List([Tag.String(String("minecraft:plains"))]))
+
+    var sec1 = LinkedMap<String, Tag>()
+    sec1.insert(String("Y"), Tag.Byte(1i8))
+    sec1.insert(String("block_states"), Tag.Compound(air_bs))
+    sec1.insert(String("biomes"), Tag.Compound(bio_plain))
+    sec1.insert(String("SkyLight"), Tag.ByteArray(sky))
+
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("status"), Tag.String(String("minecraft:full")))
+    root.insert(String("xPos"), Tag.Int(0))
+    root.insert(String("zPos"), Tag.Int(0))
+    root.insert(String("sections"), Tag.List([Tag.Compound(sec0), Tag.Compound(sec1)]))
+
+    var nbt26 = List<u8>()
+    encode_named(String(""), Tag.Compound(root), mut nbt26)
+
+    let ok(some(v20_26)) = transcode_chunk_nbt_to_v20(nbt26, -4, 19) else panic("transcode 26.4 failed")
+    let ok(some(v20_legacy)) = transcode_chunk_nbt_to_v20(make_test_chunk_nbt(false), -4, 19) else panic("transcode legacy failed")
+    assert_true(v20_26 == v20_legacy, "MC 26.4 palette encoding produces byte-identical v20 column to legacy NBT")
+}
+
 fn main() {
     test_positions()
     test_varint_and_zigzag()
@@ -395,5 +471,6 @@ fn main() {
     test_handshake_and_session_config()
     test_batch_and_summary_and_far_players()
     test_v20_transcode_and_zstd()
+    test_mc_26_4_palette_encoding()
     println("calcite-lss wire_test: ALL PASSED")
 }

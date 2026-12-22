@@ -1,0 +1,801 @@
+/// LSS Protocol v20 section-array codec & Anvil Chunk NBT -> V20 transcoder.
+///
+/// Exact match to `dev.vox.lss.common.wire.WireSectionCursor` (Layout.V20),
+/// `SectionBiomes`, and `PaperNbtSectionSerializer` / `NativeToV20Translator`:
+///
+/// V20 wire layout:
+///   VarInt dictCount
+///   repeat dictCount: VarInt utfLen + UTF-8 canonical identity
+///   VarInt sectionCount   (invariant: dictCount == 0 <=> sectionCount == 0)
+///   repeat sectionCount:
+///     i8  sectionY
+///     i16 nonEmptyBlockCount (big-endian)
+///     i16 fluidCount         (big-endian)
+///     blocks container (4096 entries; bits == 0 or 4..12; NO DIRECT mode; NO long-count prefix)
+///     biomes container (64 entries;   bits == 0 or 1..6;  NO DIRECT mode; NO long-count prefix)
+///     bool hasBlockLight [+2048 B]
+///     bool hasSkyLight   [+2048 B]
+module src.v20_codec
+
+import std.nbt.{Tag, decode_any, decode_named}
+import std.zstd
+import src.identity.{IdentityDictionary, canonical_block_state, normalize_namespaced}
+import src.protocol.{COLUMN_CODEC_RAW, COLUMN_CODEC_ZSTD, COLUMN_COMPRESS_MIN_BYTES}
+import src.wire_bytes.{WireError, WireReader, WireWriter}
+
+pub const BLOCK_ENTRIES: usize = 4096
+pub const V20_BIOME_ENTRIES: usize = 64
+pub const BLOCK_MIN_INDEXED_BITS: i32 = 4
+pub const V20_BLOCK_MAX_BITS: i32 = 12
+pub const V20_BIOME_MAX_BITS: i32 = 6
+pub const LIGHT_BYTES: usize = 2048
+pub const MAX_IDENTITY_BYTES: usize = 4096
+
+pub struct V20Container {
+    pub bits: i32
+    pub palette: List<i32>
+    pub data: List<i64>
+}
+
+pub struct V20Section {
+    pub section_y: i32
+    pub non_empty_block_count: i32
+    pub fluid_count: i32
+    pub blocks: V20Container
+    pub biomes: V20Container
+    pub block_light: List<u8>?
+    pub sky_light: List<u8>?
+}
+
+pub struct V20Column {
+    pub dictionary: List<String>
+    pub sections: List<V20Section>
+}
+
+pub fn ceil_log2(n: usize) -> i32 {
+    if n <= 1 {
+        return 0
+    }
+    var bits = 0
+    var v = n - 1
+    while v > 0 {
+        bits += 1
+        v = v >> 1
+    }
+    return bits
+}
+
+pub fn v20_bits(palette_size: usize, is_blocks: bool) -> i32 {
+    if palette_size <= 1 {
+        return 0
+    }
+    let raw = ceil_log2(palette_size)
+    if is_blocks {
+        if raw < BLOCK_MIN_INDEXED_BITS {
+            return BLOCK_MIN_INDEXED_BITS
+        }
+        return raw.min(V20_BLOCK_MAX_BITS)
+    }
+    return raw.min(V20_BIOME_MAX_BITS)
+}
+
+pub fn expected_long_count(entries: usize, bits: i32) -> usize {
+    if bits <= 0 {
+        return 0
+    }
+    let per_long = usize.wrap(64 / bits)
+    return (entries + per_long - 1) / per_long
+}
+
+/// Unpacks `entries` values from Minecraft SimpleBitStorage longs (LSB-first, no cross-long span).
+pub fn unpack_simple_bits(data: List<i64>, bits: i32, entries: usize) -> List<i32> ! WireError {
+    if bits <= 0 or bits > 32 {
+        fail WireError.Malformed("invalid unpack width {bits}")
+    }
+    let per_long = usize.wrap(64 / bits)
+    let expected = (entries + per_long - 1) / per_long
+    if data.len() != expected {
+        fail WireError.Malformed("unpack long count {data.len()} != expected {expected}")
+    }
+    let mask = if bits == 32 { 0xFFFFFFFFu64 } else { (1u64 << u64.wrap(bits)) - 1u64 }
+    var out = List<i32>()
+    out.reserve(entries)
+    for i in 0..entries {
+        let word = u64.wrap(data[i / per_long])
+        let shift = u64((i % per_long) * usize.wrap(bits))
+        out.push(i32.wrap((word >> shift) & mask))
+    }
+    return out
+}
+
+/// Packs `values` into Minecraft SimpleBitStorage longs (LSB-first, no cross-long span).
+pub fn pack_simple_bits(values: List<i32>, bits: i32) -> List<i64> ! WireError {
+    if bits <= 0 or bits > 32 {
+        fail WireError.Malformed("invalid pack width {bits}")
+    }
+    let per_long = usize.wrap(64 / bits)
+    let long_count = (values.len() + per_long - 1) / per_long
+    var out = List<i64>()
+    out.reserve(long_count)
+    for _ in 0..long_count {
+        out.push(0i64)
+    }
+    let limit = if bits < 32 { 1i64 << i64(bits) } else { 4294967296i64 }
+    for i in 0..values.len() {
+        let v = values[i]
+        if v < 0 or i64(v) >= limit {
+            fail WireError.Malformed("pack value {v} outside {bits}-bit range")
+        }
+        let word_idx = i / per_long
+        let shift = u64((i % per_long) * usize.wrap(bits))
+        let prev = u64.wrap(out[word_idx])
+        out[word_idx] = i64.wrap(prev | (u64.wrap(v) << shift))
+    }
+    return out
+}
+
+/// Reads a single element at `index` from SimpleBitStorage longs without unpacking all entries.
+pub fn bit_value_at(data: List<i64>, bits: i32, index: usize) -> i32 {
+    let per_long = usize.wrap(64 / bits)
+    let word = u64.wrap(data[index / per_long])
+    let shift = u64((index % per_long) * usize.wrap(bits))
+    let mask = if bits == 32 { 0xFFFFFFFFu64 } else { (1u64 << u64.wrap(bits)) - 1u64 }
+    return i32.wrap((word >> shift) & mask)
+}
+
+/// Center-of-cell sampling index for 4096 -> 64 biome reduction (`SectionBiomes.sampleIndex`).
+pub fn biome_sample_index(cell: usize) -> usize {
+    let qx = cell & 3
+    let qz = (cell >> 2) & 3
+    let qy = (cell >> 4) & 3
+    return ((4 * qy + 2) << 8) | ((4 * qz + 2) << 4) | (4 * qx + 2)
+}
+
+// ---- V20 wire emit & parse --------------------------------------------------
+
+fn check_v20_width(bits: i32, is_blocks: bool) ! WireError {
+    let max_bits = if is_blocks { V20_BLOCK_MAX_BITS } else { V20_BIOME_MAX_BITS }
+    if bits < 0 or bits > max_bits {
+        fail WireError.Malformed("v20 width {bits} outside [0, {max_bits}]")
+    }
+    if is_blocks and bits >= 1 and bits < BLOCK_MIN_INDEXED_BITS {
+        fail WireError.Malformed("v20 block width {bits} below floor 4")
+    }
+}
+
+fn write_v20_container(w: mut WireWriter, c: V20Container, entries: usize, is_blocks: bool, dict_size: i32) ! WireError {
+    try check_v20_width(c.bits, is_blocks)
+    w.write_u8(u8.wrap(c.bits))
+    if c.bits == 0 {
+        if c.palette.len() != 1 or not c.data.is_empty() {
+            fail WireError.Malformed(String("malformed single-value container"))
+        }
+        let idx = c.palette[0]
+        if idx < 0 or idx >= dict_size {
+            fail WireError.Malformed("palette index {idx} outside dictionary {dict_size}")
+        }
+        w.write_varint(idx)
+        return
+    }
+    if c.palette.is_empty() or c.palette.len() > entries {
+        fail WireError.Malformed("palette length {c.palette.len()} outside [1, {entries}]")
+    }
+    w.write_varint(i32.wrap(c.palette.len()))
+    for idx in c.palette {
+        if idx < 0 or idx >= dict_size {
+            fail WireError.Malformed("palette index {idx} outside dictionary {dict_size}")
+        }
+        w.write_varint(idx)
+    }
+    let expected = expected_long_count(entries, c.bits)
+    if c.data.len() != expected {
+        fail WireError.Malformed("container data longs {c.data.len()} != {expected}")
+    }
+    for word in c.data {
+        w.write_i64(word)
+    }
+}
+
+fn read_v20_container(r: mut WireReader, entries: usize, is_blocks: bool, dict_size: i32) -> V20Container ! WireError {
+    let bits = i32(try r.read_u8())
+    try check_v20_width(bits, is_blocks)
+    if bits == 0 {
+        let v = try r.read_varint_count("palette index")
+        if v >= dict_size {
+            fail WireError.Malformed("palette index {v} outside dictionary {dict_size}")
+        }
+        return V20Container { bits: 0, palette: [v], data: List<i64>() }
+    }
+    let count = try r.read_varint_count("palette count")
+    if count == 0 or usize.wrap(count) > entries {
+        fail WireError.Malformed("palette count {count} outside [1, {entries}]")
+    }
+    var palette = List<i32>()
+    palette.reserve(usize.wrap(count))
+    for _ in 0..usize.wrap(count) {
+        let v = try r.read_varint_count("palette index")
+        if v >= dict_size {
+            fail WireError.Malformed("palette index {v} outside dictionary {dict_size}")
+        }
+        palette.push(v)
+    }
+    let long_count = expected_long_count(entries, bits)
+    if r.remaining() < long_count * 8 {
+        fail WireError.Malformed(String("truncated container data longs"))
+    }
+    var data = List<i64>()
+    data.reserve(long_count)
+    for _ in 0..long_count {
+        data.push(try r.read_i64())
+    }
+    return V20Container { bits: bits, palette: palette, data: data }
+}
+
+/// Emits a `V20Column` into canonical LSS v20 section-array wire bytes.
+pub fn emit_v20_column(col: V20Column) -> List<u8> ! WireError {
+    if col.sections.is_empty() != col.dictionary.is_empty() {
+        fail WireError.Malformed("clear-column invariant violated: dict={col.dictionary.len()} sections={col.sections.len()}")
+    }
+    var w = WireWriter.new(64 + col.dictionary.len() * 32 + col.sections.len() * 2048)
+    let dict_size = i32.wrap(col.dictionary.len())
+    w.write_varint(dict_size)
+    for entry in col.dictionary {
+        if entry.to_bytes().len() > MAX_IDENTITY_BYTES {
+            fail WireError.Malformed(String("dictionary entry exceeds 4096 bytes"))
+        }
+        w.write_utf(entry)
+    }
+    w.write_varint(i32.wrap(col.sections.len()))
+    for s in col.sections {
+        if s.section_y < -128 or s.section_y > 127 {
+            fail WireError.Malformed("sectionY {s.section_y} outside i8 range")
+        }
+        w.write_i8(i8.wrap(s.section_y))
+        w.write_i16(i16.wrap(s.non_empty_block_count))
+        w.write_i16(i16.wrap(s.fluid_count))
+        try write_v20_container(mut w, s.blocks.copy(), BLOCK_ENTRIES, true, dict_size)
+        try write_v20_container(mut w, s.biomes.copy(), V20_BIOME_ENTRIES, false, dict_size)
+        if let bl = s.block_light {
+            if bl.len() != LIGHT_BYTES {
+                fail WireError.Malformed("blockLight len {bl.len()} != 2048")
+            }
+            w.write_u8(1u8)
+            w.write_bytes(bl)
+        } else {
+            w.write_u8(0u8)
+        }
+        if let sl = s.sky_light {
+            if sl.len() != LIGHT_BYTES {
+                fail WireError.Malformed("skyLight len {sl.len()} != 2048")
+            }
+            w.write_u8(1u8)
+            w.write_bytes(sl)
+        } else {
+            w.write_u8(0u8)
+        }
+    }
+    return w.into_bytes()
+}
+
+/// Parses canonical LSS v20 section-array wire bytes (strict hostile-input bounds).
+pub fn parse_v20_column(body: List<u8>) -> V20Column ! WireError {
+    var r = WireReader.new(body)
+    let dict_count = try r.read_varint_count("dictCount")
+    if usize.wrap(dict_count) > r.remaining() {
+        fail WireError.Malformed("dictCount {dict_count} exceeds remaining bytes")
+    }
+    var dict = List<String>()
+    for _ in 0..usize.wrap(dict_count) {
+        dict.push(try r.read_utf(MAX_IDENTITY_BYTES))
+    }
+    let section_count = try r.read_varint_count("sectionCount")
+    if (section_count == 0) != dict.is_empty() {
+        fail WireError.Malformed("clear-column invariant violated")
+    }
+    if usize.wrap(section_count) > r.remaining() {
+        fail WireError.Malformed("sectionCount {section_count} exceeds remaining bytes")
+    }
+    var sections = List<V20Section>()
+    for _ in 0..usize.wrap(section_count) {
+        let sy = i32(try r.read_i8())
+        let non_empty = i32(try r.read_i16())
+        let fluid = i32(try r.read_i16())
+        let blocks = try read_v20_container(mut r, BLOCK_ENTRIES, true, dict_count)
+        let biomes = try read_v20_container(mut r, V20_BIOME_ENTRIES, false, dict_count)
+        let has_bl = try r.read_bool()
+        let bl: List<u8>? = if has_bl { some(try r.read_bytes(LIGHT_BYTES)) } else { none }
+        let has_sl = try r.read_bool()
+        let sl: List<u8>? = if has_sl { some(try r.read_bytes(LIGHT_BYTES)) } else { none }
+        sections.push(V20Section {
+            section_y: sy,
+            non_empty_block_count: non_empty,
+            fluid_count: fluid,
+            blocks: blocks,
+            biomes: biomes,
+            block_light: bl,
+            sky_light: sl,
+        })
+    }
+    try r.require_drained("v20 column")
+    return V20Column { dictionary: dict, sections: sections }
+}
+
+/// Returns the canonical empty (clear) v20 column: `[0, 0]` (`dictCount=0, sectionCount=0`).
+pub fn empty_v20_column_bytes() -> List<u8> {
+    return [0u8, 0u8]
+}
+
+// ---- Anvil Chunk NBT -> V20 Transcoder --------------------------------------
+
+fn is_air_block(name: String) -> bool {
+    return name == "minecraft:air" or name == "minecraft:cave_air" or name == "minecraft:void_air"
+}
+
+fn is_fluid_state(name: String, props: SortedMap<String, String>) -> bool {
+    if name == "minecraft:water" or
+        name == "minecraft:lava" or
+        name == "minecraft:bubble_column" or
+        name == "minecraft:kelp" or
+        name == "minecraft:kelp_plant" or
+        name == "minecraft:seagrass" or
+        name == "minecraft:tall_seagrass" {
+        return true
+    }
+    if let wl = props.find(String("waterlogged")) {
+        return wl == "true"
+    }
+    return false
+}
+
+fn any_nonzero_byte(arr: List<u8>) -> bool {
+    for b in arr {
+        if b != 0u8 {
+            return true
+        }
+    }
+    return false
+}
+
+fn tag_as_i32(t: Tag) -> i32? {
+    return match t {
+        Tag.Byte(v) => some(i32(v)),
+        Tag.Short(v) => some(i32(v)),
+        Tag.Int(v) => some(v),
+        Tag.Long(v) => some(i32.wrap(v)),
+        _ => none,
+    }
+}
+
+fn tag_as_string(t: Tag) -> String? {
+    return match t {
+        Tag.String(s) => some(s.copy()),
+        _ => none,
+    }
+}
+
+fn tag_as_bytes(t: Tag) -> List<u8>? {
+    return match t {
+        Tag.ByteArray(arr) => {
+            var out = List<u8>()
+            out.reserve(arr.len())
+            for b in arr {
+                out.push(u8.wrap(b))
+            }
+            return some(out)
+        },
+        _ => none,
+    }
+}
+
+fn decode_chunk_root(nbt_bytes: List<u8>) -> LinkedMap<String, Tag> ! WireError {
+    if nbt_bytes.is_empty() {
+        fail WireError.Malformed(String("empty chunk NBT"))
+    }
+    // File-format Anvil NBT starts with TAG_Compound(10) + 2-byte BE name length.
+    // Network/unnamed NBT starts directly with TAG_Compound(10) + first child tag.
+    if nbt_bytes.len() >= 3 and nbt_bytes[0] == 10u8 and nbt_bytes[1] == 0u8 and nbt_bytes[2] == 0u8 {
+        var at: usize = 0
+        if let ok((_, Tag.Compound(m))) = decode_named(nbt_bytes.copy(), mut at) {
+            return m
+        }
+    }
+    var at2: usize = 0
+    if let ok(Tag.Compound(m2)) = decode_any(nbt_bytes.copy(), mut at2) {
+        return m2
+    }
+    var at3: usize = 0
+    if let ok((_, Tag.Compound(m3))) = decode_named(nbt_bytes, mut at3) {
+        return m3
+    }
+    fail WireError.Malformed(String("failed to decode chunk root NBT compound"))
+}
+
+struct ParsedNbtSection {
+    section_y: i32
+    non_empty: i32
+    fluid: i32
+    block_bits: i32
+    block_identities: List<String>
+    block_data: List<i64>
+    biome_bits: i32
+    biome_identities: List<String>
+    biome_data: List<i64>
+    block_light: List<u8>?
+    sky_light: List<u8>?
+    lit_by_block: bool
+    lit_by_sky: bool
+}
+
+fn parse_nbt_block_palette_entry(entry: Tag) -> (String, bool, bool) ! WireError {
+    let Tag.Compound(m) = entry else fail WireError.Malformed(String("block palette entry is not compound"))
+    let name_tag = m.find(String("Name")) else fail WireError.Malformed(String("block palette entry missing Name"))
+    let raw_name = tag_as_string(name_tag) else fail WireError.Malformed(String("block Name not string"))
+    let name = normalize_namespaced(raw_name)
+    var props = SortedMap<String, String>()
+    if let p_tag = m.find(String("Properties")) {
+        if let Tag.Compound(pm) = p_tag {
+            for (k, v) in pm {
+                if let vs = tag_as_string(v) {
+                    props.insert(k.copy(), vs)
+                }
+            }
+        }
+    }
+    let air = is_air_block(name.copy())
+    let fluid = is_fluid_state(name.copy(), props.copy())
+    let ident = try canonical_block_state(name, props)
+    return (ident, air, fluid)
+}
+
+fn parse_nbt_biomes(sec_map: LinkedMap<String, Tag>, primary_key: str) -> (i32, List<String>, List<i64>) ! WireError {
+    var b_tag_opt: Tag? = none
+    if let t = sec_map.find(String(primary_key)) {
+        b_tag_opt = some(t.copy())
+    }
+    if b_tag_opt == none and primary_key != "biomes" {
+        if let t = sec_map.find(String("biomes")) {
+            b_tag_opt = some(t.copy())
+        }
+    }
+    if b_tag_opt == none and primary_key != "noise_biomes" {
+        if let t = sec_map.find(String("noise_biomes")) {
+            b_tag_opt = some(t.copy())
+        }
+    }
+    let default_biome = String("minecraft:plains")
+    let b_tag = b_tag_opt else return (0, [default_biome], List<i64>())
+    let Tag.Compound(bm) = b_tag else return (0, [default_biome], List<i64>())
+    let pal_tag = bm.find(String("palette")) else return (0, [default_biome], List<i64>())
+    let Tag.List(pal_list) = pal_tag else return (0, [default_biome], List<i64>())
+    if pal_list.is_empty() {
+        return (0, [default_biome], List<i64>())
+    }
+    var pal = List<String>()
+    pal.reserve(pal_list.len())
+    for item in pal_list {
+        let s = tag_as_string(item) ?? String("minecraft:plains")
+        pal.push(normalize_namespaced(s))
+    }
+    if pal.len() == 1 {
+        return (0, pal, List<i64>())
+    }
+    let data_tag = bm.find(String("data")) else return (0, [pal[0].copy()], List<i64>())
+    let Tag.LongArray(data_longs) = data_tag else return (0, [pal[0].copy()], List<i64>())
+
+    let disk_bits = ceil_log2(pal.len()).max(1)
+    let longs_64 = expected_long_count(V20_BIOME_ENTRIES, disk_bits)
+    let longs_4096 = expected_long_count(BLOCK_ENTRIES, disk_bits)
+
+    if data_longs.len() == longs_64 {
+        // Already 64-entry 4x4x4 layout!
+        if disk_bits <= V20_BIOME_MAX_BITS {
+            return (disk_bits, pal, data_longs.copy())
+        }
+        // Unlikely (>64 distinct entries in 64 cells): re-palettize
+        let unpacked = try unpack_simple_bits(data_longs, disk_bits, V20_BIOME_ENTRIES)
+        return try repalettize_biomes_64(unpacked, pal)
+    }
+
+    if data_longs.len() == longs_4096 {
+        // Minecraft 26.4 per-block (4096-entry) biome layout -> reduce to 64 cells!
+        var sampled = List<i32>()
+        sampled.reserve(V20_BIOME_ENTRIES)
+        for cell in 0..V20_BIOME_ENTRIES {
+            let block_idx = biome_sample_index(cell)
+            let p_idx = bit_value_at(data_longs, disk_bits, block_idx)
+            sampled.push(if p_idx >= 0 and usize.wrap(p_idx) < pal.len() { p_idx } else { 0 })
+        }
+        return try repalettize_biomes_64(sampled, pal)
+    }
+
+    // Fallback: unknown data length -> uniform default biome
+    return (0, [default_biome], List<i64>())
+}
+
+fn repalettize_biomes_64(cell_pal_indices: List<i32>, src_pal: List<String>) -> (i32, List<String>, List<i64>) ! WireError {
+    var seen = LinkedMap<i32, i32>()
+    var out_pal = List<String>()
+    var remapped = List<i32>()
+    remapped.reserve(V20_BIOME_ENTRIES)
+    for idx in cell_pal_indices {
+        let safe_idx = if idx >= 0 and usize.wrap(idx) < src_pal.len() { idx } else { 0 }
+        let local = if let existing = seen.find(safe_idx) {
+            existing
+        } else {
+            let next_id = i32.wrap(out_pal.len())
+            seen.insert(safe_idx, next_id)
+            out_pal.push(src_pal[usize.wrap(safe_idx)].copy())
+            next_id
+        }
+        remapped.push(local)
+    }
+    let bits = v20_bits(out_pal.len(), false)
+    if bits == 0 {
+        return (0, out_pal, List<i64>())
+    }
+    let packed = try pack_simple_bits(remapped, bits)
+    return (bits, out_pal, packed)
+}
+
+fn parse_nbt_section(sec_map: LinkedMap<String, Tag>, biomes_key: str) -> ParsedNbtSection? ! WireError {
+    let sy_tag = sec_map.find(String("Y")) else return none
+    let sy = tag_as_i32(sy_tag) else return none
+
+    let raw_bl = if let t = sec_map.find(String("BlockLight")) { tag_as_bytes(t) } else { none }
+    let raw_sl = if let t = sec_map.find(String("SkyLight")) { tag_as_bytes(t) } else { none }
+    let bl_opt: List<u8>? = if let bl = raw_bl {
+        if bl.len() == LIGHT_BYTES { some(bl) } else { none }
+    } else {
+        none
+    }
+    let sl_opt: List<u8>? = if let sl = raw_sl {
+        if sl.len() == LIGHT_BYTES { some(sl) } else { none }
+    } else {
+        none
+    }
+    let lit_bl = if let bl = bl_opt { any_nonzero_byte(bl) } else { false }
+    let lit_sl = if let sl = sl_opt { any_nonzero_byte(sl) } else { false }
+
+    // Parse block_states
+    var block_bits = 0
+    var block_pal = List<String>()
+    var block_data = List<i64>()
+    var non_empty = 0
+    var fluid_count = 0
+
+    if let bs_tag = sec_map.find(String("block_states")) {
+        let Tag.Compound(bsm) = bs_tag else return none
+        let pal_tag = bsm.find(String("palette")) else return none
+        let Tag.List(pal_list) = pal_tag else return none
+        if pal_list.is_empty() {
+            return none
+        }
+        var is_air = List<bool>()
+        var is_fluid = List<bool>()
+        block_pal.reserve(pal_list.len())
+        is_air.reserve(pal_list.len())
+        is_fluid.reserve(pal_list.len())
+        for item in pal_list {
+            let (ident, air, fl) = try parse_nbt_block_palette_entry(item)
+            block_pal.push(ident)
+            is_air.push(air)
+            is_fluid.push(fl)
+        }
+        if block_pal.len() == 1 {
+            block_bits = 0
+            if not is_air[0] {
+                non_empty = 4096
+            }
+            if is_fluid[0] {
+                fluid_count = 4096
+            }
+        } else {
+            let data_tag = bsm.find(String("data")) else return none
+            let Tag.LongArray(data_longs) = data_tag else return none
+            let bits = v20_bits(block_pal.len(), true)
+            let expected = expected_long_count(BLOCK_ENTRIES, bits)
+            if data_longs.len() != expected {
+                return none
+            }
+            block_bits = bits
+            block_data = data_longs.copy()
+            // Histogram cells for exact nonEmptyBlockCount and fluidCount
+            let per_long = usize.wrap(64 / bits)
+            let mask = (1u64 << u64.wrap(bits)) - 1u64
+            var cell_idx: usize = 0
+            for word_i64 in block_data {
+                var w = u64.wrap(word_i64)
+                var j: usize = 0
+                while j < per_long and cell_idx < BLOCK_ENTRIES {
+                    let p_idx = usize.wrap(w & mask)
+                    if p_idx < block_pal.len() {
+                        if not is_air[p_idx] {
+                            non_empty += 1
+                        }
+                        if is_fluid[p_idx] {
+                            fluid_count += 1
+                        }
+                    }
+                    w = w >> u64.wrap(bits)
+                    j += 1
+                    cell_idx += 1
+                }
+            }
+        }
+    } else {
+        // Light-only section (no block_states): treat as all-air
+        block_bits = 0
+        block_pal = [String("minecraft:air")]
+        non_empty = 0
+        fluid_count = 0
+    }
+
+    let (biome_bits, biome_pal, biome_data) = try parse_nbt_biomes(sec_map, biomes_key)
+
+    return some(ParsedNbtSection {
+        section_y: sy,
+        non_empty: non_empty,
+        fluid: fluid_count,
+        block_bits: block_bits,
+        block_identities: block_pal,
+        block_data: block_data,
+        biome_bits: biome_bits,
+        biome_identities: biome_pal,
+        biome_data: biome_data,
+        block_light: if lit_bl { bl_opt } else { none },
+        sky_light: if lit_sl { sl_opt } else { none },
+        lit_by_block: lit_bl,
+        lit_by_sky: lit_sl,
+    })
+}
+
+/// Transcodes a full Anvil chunk NBT blob (as returned by `chunk_nbt_read` or `.mca` files)
+/// directly into canonical LSS v20 section-array wire bytes.
+///
+/// Returns `none` if the chunk is not `minecraft:full` (or has no `sections` tag).
+/// Returns `some([0, 0])` for an empty (all-air, unlit) full chunk.
+pub fn transcode_chunk_nbt_to_v20(nbt_bytes: List<u8>, min_section_y: i32, max_section_y: i32) -> List<u8>? ! WireError {
+    let root = try decode_chunk_root(nbt_bytes)
+    // Check status: "status" (MC 26.4+) or "Status" (pre-26.4)
+    var status_opt: String? = none
+    if let t = root.find(String("status")) {
+        status_opt = tag_as_string(t)
+    }
+    if status_opt == none {
+        if let t = root.find(String("Status")) {
+            status_opt = tag_as_string(t)
+        }
+    }
+    let status = status_opt else return none
+    var biomes_key: str = "biomes"
+    if status != "minecraft:full" and status != "full" {
+        if status == "minecraft:initialize_light" or status == "initialize_light" or
+            status == "minecraft:light" or status == "light" {
+            return none
+        }
+        // Upgraded chunk awaiting biome pass uses noise_biomes
+        if status == "minecraft:biomes" or status == "biomes" {
+            biomes_key = "noise_biomes"
+        } else {
+            return none
+        }
+    }
+
+    let sec_tag = root.find(String("sections")) else return none
+    let Tag.List(sec_list) = sec_tag else return none
+
+    var parsed = List<ParsedNbtSection>()
+    var min_content: i32 = 2147483647
+    var max_content: i32 = -2147483648
+    for item in sec_list {
+        let Tag.Compound(sm) = item else continue
+        if let sy_t = sm.find(String("Y")) {
+            if let sy = tag_as_i32(sy_t) {
+                if sy < min_section_y or sy > max_section_y {
+                    continue
+                }
+            }
+        }
+        if let p = try parse_nbt_section(sm, biomes_key) {
+            if p.non_empty != 0 {
+                if p.section_y < min_content { min_content = p.section_y }
+                if p.section_y > max_content { max_content = p.section_y }
+            }
+            parsed.push(p)
+        }
+    }
+
+    // Boundary-light band rule (matches PaperNbtSectionSerializer):
+    // Keep sections with nonEmpty > 0, OR litByBlock, OR litBySky within [minContent-1, maxContent+1].
+    let no_content = min_content == 2147483647
+    let lo = if no_content { 0 } else { min_content - 1 }
+    let hi = if no_content { -1 } else { max_content + 1 }
+
+    var kept = List<ParsedNbtSection>()
+    for p in parsed {
+        let keep = p.non_empty != 0 or
+            p.lit_by_block or
+            (not no_content and p.lit_by_sky and p.section_y >= lo and p.section_y <= hi)
+        if keep {
+            kept.push(p.copy())
+        }
+    }
+
+    if kept.is_empty() {
+        return some(empty_v20_column_bytes())
+    }
+
+    // Build shared first-seen column identity dictionary and emit V20Column
+    var dict = IdentityDictionary.new()
+    var v20_sections = List<V20Section>()
+    v20_sections.reserve(kept.len())
+    for p in kept {
+        var blk_pal = List<i32>()
+        blk_pal.reserve(p.block_identities.len())
+        for ident in p.block_identities {
+            blk_pal.push(try dict.index_of(ident))
+        }
+        var bio_pal = List<i32>()
+        bio_pal.reserve(p.biome_identities.len())
+        for ident in p.biome_identities {
+            bio_pal.push(try dict.index_of(ident))
+        }
+        v20_sections.push(V20Section {
+            section_y: p.section_y,
+            non_empty_block_count: p.non_empty,
+            fluid_count: p.fluid,
+            blocks: V20Container {
+                bits: p.block_bits,
+                palette: blk_pal,
+                data: p.block_data.copy(),
+            },
+            biomes: V20Container {
+                bits: p.biome_bits,
+                palette: bio_pal,
+                data: p.biome_data.copy(),
+            },
+            block_light: p.block_light.copy(),
+            sky_light: p.sky_light.copy(),
+        })
+    }
+
+    let col = V20Column {
+        dictionary: dict.entries,
+        sections: v20_sections,
+    }
+    return some(try emit_v20_column(col))
+}
+
+/// Compresses raw v20 bytes with zstd-1 if >= 512 bytes and strictly smaller.
+pub fn compress_v20_for_store(raw: List<u8>) -> (u8, List<u8>) {
+    if raw.len() >= COLUMN_COMPRESS_MIN_BYTES {
+        let comp = zstd.compress(raw.copy(), 1)
+        if comp.len() < raw.len() {
+            return (COLUMN_CODEC_ZSTD, comp)
+        }
+    }
+    return (COLUMN_CODEC_RAW, raw.copy())
+}
+
+/// Prepares stored `(codec, payload)` for a client with or without `CAPABILITY_ZSTD_COLUMNS`.
+pub fn prepare_for_client(stored_codec: u8, stored_payload: List<u8>, client_zstd: bool) -> (u8, List<u8>) ! WireError {
+    if stored_codec == COLUMN_CODEC_RAW {
+        if client_zstd and stored_payload.len() >= COLUMN_COMPRESS_MIN_BYTES {
+            let comp = zstd.compress(stored_payload.copy(), 1)
+            if comp.len() < stored_payload.len() {
+                return (COLUMN_CODEC_ZSTD, comp)
+            }
+        }
+        return (COLUMN_CODEC_RAW, stored_payload.copy())
+    }
+    if stored_codec == COLUMN_CODEC_ZSTD {
+        if client_zstd {
+            return (COLUMN_CODEC_ZSTD, stored_payload.copy())
+        }
+        return match zstd.decompress(stored_payload) {
+            ok(raw) => (COLUMN_CODEC_RAW, raw),
+            err(_) => fail WireError.Malformed(String("zstd decompression failed")),
+        }
+    }
+    fail WireError.Malformed("unknown stored codec {stored_codec}")
+}

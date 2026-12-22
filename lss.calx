@@ -1,0 +1,1496 @@
+/// LOD Server Support (Voxy / LSS protocol v20) plugin for Calcite (`calcite_v1` API 1.7).
+///
+/// Speaks the canonical LSS protocol v20 wire format (`VoX/lod-server-support`, MIT)
+/// over `lss:*` custom payload channels:
+/// - Handshake (`lss:handshake_c2s` -> `lss:session_config`) + `lss:client_info`
+/// - Streaming voxel columns (`lss:batch_chunk_req` -> `lss:voxel_column` + `lss:batch_response`)
+///   with in-memory fast path (`chunk_nbt_read`), persistent SQLite LOD store (`async_sql`),
+///   Zstd-1 wire compression, and on-demand chunk loading via `terrain_request`
+/// - Automatic LOD caching on `chunk_load` (including `/pregen`)
+/// - Dirty column tracking & periodic `lss:dirty_columns` broadcasts on block edits
+/// - Region summaries (`lss:region_summary_req` -> `lss:region_summary`) & `lss:col_stamps`
+/// - Far Players (`lss:far_player_prefs` -> `lss:far_player_roster` & `lss:far_player_updates`)
+/// - Admin/player commands: `/lsslod` and `/vsslod` (`stats`, `diag`, `reload`, `clearcache`, `help`)
+module lss
+
+import calcite.{
+    AbiError,
+    AsyncOp,
+    BlockPos,
+    CALL_KIND_ASYNC,
+    CALL_KIND_MESSAGE,
+    Chunk,
+    Connection,
+    GAME_MODE_SPECTATOR,
+    GlobalCtx,
+    LOG_LEVEL_INFO,
+    LOG_LEVEL_WARN,
+    MESSAGE_TARGET_PLAYER,
+    NetCtx,
+    PROTOCOL_STATE_PLAY,
+    Player,
+    RegionCtx,
+    STATUS_BUDGET_EXCEEDED,
+    STATUS_NOT_FOUND,
+    STATUS_OUT_OF_REGION,
+    STATUS_STALE_HANDLE,
+    World,
+}
+import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, session}
+import calcite.kit.{
+    CommandInput,
+    Delivery,
+    Event,
+    IoResult,
+    Part,
+    SqlValue,
+    Text,
+    To,
+    arg_spec,
+    arg_text,
+    command_spec,
+    is_command,
+    reply,
+    result,
+    sql,
+    to_bytes,
+}
+import std.bytes.{u64_le}
+import std.nbt.{Tag, decode_any, decode_named}
+import src.protocol.{
+    CAPABILITY_FAR_PLAYERS,
+    CAPABILITY_ZSTD_COLUMNS,
+    CHANNEL_BATCH_RESPONSE,
+    CHANNEL_CHUNK_REQUEST,
+    CHANNEL_CLIENT_INFO,
+    CHANNEL_COL_STAMPS,
+    CHANNEL_DIRTY_COLUMNS,
+    CHANNEL_FAR_PLAYER_PREFS,
+    CHANNEL_FAR_PLAYER_ROSTER,
+    CHANNEL_FAR_PLAYER_UPDATES,
+    CHANNEL_HANDSHAKE,
+    CHANNEL_REGION_SUMMARY,
+    CHANNEL_REGION_SUMMARY_REQ,
+    CHANNEL_SESSION_CONFIG,
+    CHANNEL_VOXEL_COLUMN,
+    COLUMN_SOURCE_IN_MEMORY,
+    COLUMN_SOURCE_STORE,
+    FarRosterEntry,
+    FarUpdateEntry,
+    PROTOCOL_VERSION,
+    RESPONSE_NOT_GENERATED,
+    RESPONSE_UP_TO_DATE,
+    RegionSummary,
+    SERVER_DATA_VERSION,
+    SESSION_FLAG_OFF_PERMISSION,
+    SESSION_FLAG_OFF_SERVER,
+    SESSION_FLAG_OFF_WORLD,
+    STAMP_NO_REGION,
+    decode_batch_chunk_request,
+    decode_client_info,
+    decode_far_player_prefs,
+    decode_handshake,
+    decode_region_summary_request,
+    encode_batch_response,
+    encode_col_stamps,
+    encode_dirty_columns,
+    encode_far_player_roster,
+    encode_far_player_updates,
+    encode_region_summary,
+    encode_session_config,
+    encode_voxel_column_framed,
+    evaluate_handshake,
+    quantize_angle,
+    quantize_pos,
+    quantize_vel,
+}
+import src.v20_codec.{compress_v20_for_store, prepare_for_client, transcode_chunk_nbt_to_v20}
+import src.wire_bytes.{chebyshev_distance, pack_position, region_coord, unpack_x, unpack_z}
+
+const CURRENT_CONN: u64 = 0x0900000000000000
+const SQL_CB_SCHEMA: u32 = 1001
+const SQL_CB_UPSERT: u32 = 1002
+const SQL_CB_LOOKUP_BATCH: u32 = 1003
+const SQL_CB_REGION_SUMMARY: u32 = 1004
+const SQL_CB_CLEAR_CACHE: u32 = 1005
+const SQL_CB_DIAG_COUNT: u32 = 1006
+
+const SQL_LOOKUP_BATCH_LIMIT: usize = 64
+const SCRATCH_CHUNK_LEN: u32 = 65536
+const MAX_CHUNK_NBT_BYTES: usize = 4194304
+
+@plugin(id: "lss", name: "LOD Server Support", version: "0.1.0")
+pub struct LssPlugin {
+    cfg: Config
+    perm_use: PermUse
+    perm_admin: PermAdmin
+    perm_far_hidden: PermFarHidden
+    player_state: PlayerState
+    global_state: GlobalState
+    net_bridge: NetBridge
+    sql_bridge: SqlBridge
+    commands: Commands
+    msg_net_payload: NetPayloadMsg
+    msg_dirty_mark: DirtyMarkMsg
+    msg_dirty_push: DirtyPushMsg
+    msg_reload_push: ReloadPushMsg
+    msg_far_sample_req: FarSampleReqMsg
+    msg_far_sample_rep: FarSampleRepMsg
+    msg_far_frame_push: FarFramePushMsg
+    on_chunk_load: OnChunkLoad
+    on_block_break: OnBlockBreak
+    on_block_place: OnBlockPlace
+    on_explosion: OnExplosion
+    on_piston_move: OnPistonMove
+    on_falling_land: OnFallingLand
+    on_world_change: OnWorldChange
+    on_player_quit: OnPlayerQuit
+    tick_broadcast: TickBroadcast
+    tick_far_players: TickFarPlayers
+}
+
+// ---- Configuration & Permissions --------------------------------------------
+
+@config
+pub struct Config {
+    /// Master switch for distant terrain streaming.
+    pub enabled: bool = true
+    /// Maximum LOD radius in chunks for minecraft:overworld (0 disables).
+    pub lod_distance_overworld: i32 = 512
+    /// Maximum LOD radius in chunks for minecraft:the_nether (0 disables).
+    pub lod_distance_nether: i32 = 64
+    /// Maximum LOD radius in chunks for minecraft:the_end (0 disables).
+    pub lod_distance_end: i32 = 512
+    /// Fallback LOD radius for custom dimensions.
+    pub lod_distance_default: i32 = 256
+    /// Allow on-demand loading/generation of uncached chunks via terrain_request.
+    pub generation_enabled: bool = true
+    /// Enable Zstd-1 wire compression when clients advertise CAPABILITY_ZSTD_COLUMNS.
+    pub zstd_columns: bool = true
+    /// Ask v0.19+ clients not to write downloaded LODs into map mods (Xaero/JourneyMap).
+    pub deny_map_ingestion: bool = false
+    /// Require the `lss.use` permission to receive LOD terrain.
+    pub require_permission: bool = false
+    /// Reveal permission refusal reason in SessionConfig off-reason flags.
+    pub show_permission_refusal: bool = false
+    /// Maximum columns sent to one player from a single request batch.
+    pub max_columns_per_batch_per_player: i32 = 32
+    /// Maximum on-demand terrain_request tickets queued per request batch.
+    pub max_gen_tickets_per_batch: i32 = 4
+    /// Dirty column broadcast cadence in ticks (default 200 = 10 seconds, 0 disables sends).
+    pub dirty_broadcast_interval_ticks: i32 = 200
+    /// Far players mode: "off", "opt_in", "on", or "required".
+    pub far_players_mode: String = "on"
+    /// Hide holders of `lss.farplayers.hidden` automatically in all modes.
+    pub far_players_hide_permission_holders: bool = false
+    /// Maximum Far Players distance in blocks.
+    pub far_players_max_blocks: i32 = 2048
+    /// Minimum Far Players distance in blocks (beyond normal render distance).
+    pub far_players_min_blocks: i32 = 128
+    /// Far Players update cadence in ticks.
+    pub far_players_cadence_ticks: i32 = 10
+    /// Send spectator players as far players.
+    pub far_players_send_spectators: bool = false
+    /// Automatically cache loaded chunks into SQLite on chunk_load.
+    pub cache_on_chunk_load: bool = true
+}
+
+@permission("lss.use")
+pub struct PermUse {}
+
+@permission("lss.admin", default: Access.Op)
+pub struct PermAdmin {}
+
+@permission("lss.farplayers.hidden", default: Access.Op)
+pub struct PermFarHidden {}
+
+fn lod_distance_for(cfg: Config, dim: String) -> i32 {
+    if dim == "minecraft:overworld" {
+        return cfg.lod_distance_overworld.max(0).min(2048)
+    }
+    if dim == "minecraft:the_nether" {
+        return cfg.lod_distance_nether.max(0).min(2048)
+    }
+    if dim == "minecraft:the_end" {
+        return cfg.lod_distance_end.max(0).min(2048)
+    }
+    return cfg.lod_distance_default.max(0).min(2048)
+}
+
+fn section_y_bounds_for(dim: String) -> (i32, i32) {
+    if dim == "minecraft:the_nether" or dim == "minecraft:the_end" {
+        return (0, 15)
+    }
+    return (-4, 19)
+}
+
+// ---- Host-owned Session State -----------------------------------------------
+
+@nbt
+pub struct PendingLookup {
+    pub op: u64
+    pub player: u64
+    pub dimension: String
+    pub positions: List<i64>
+    pub client_timestamps: List<i64>
+}
+
+@nbt
+pub struct PendingSummary {
+    pub op: u64
+    pub player: u64
+    pub dimension: String
+    pub center_tile_x: i32
+    pub center_tile_z: i32
+    pub tile_radius: i32
+}
+
+@session(per: Owner.Player)
+pub struct PlayerState {
+    pub handshook: bool = false
+    pub registered: bool = false
+    pub protocol_version: i32 = 0
+    pub capabilities: i32 = 0
+    pub client_data_version: i32 = 0
+    pub summary_capable: bool = false
+    pub last_dimension: String = ""
+    pub far_prefs_received: bool = false
+    pub far_enabled: bool = false
+    pub far_max_blocks: i32 = 2048
+    pub far_min_blocks: i32 = 128
+    pub far_share_self: bool = true
+    pub far_share_blocks: i32 = 2048
+    pub far_roster_sent_epoch: i32 = 0
+    pub cols_sent_mem: i64 = 0
+    pub cols_sent_store: i64 = 0
+    pub bytes_sent: i64 = 0
+    pub up_to_date_sent: i64 = 0
+    pub not_gen_sent: i64 = 0
+    pub gen_requested: i64 = 0
+    pub pending_lookups: List<PendingLookup> = []
+    pub pending_summaries: List<PendingSummary> = []
+}
+
+@nbt
+pub struct DirtyEntry {
+    pub dimension: String
+    pub packed_pos: i64
+}
+
+@nbt
+pub struct FarPlayerSample {
+    pub player: u64
+    pub uuid_msb: i64
+    pub uuid_lsb: i64
+    pub name: String
+    pub dimension: String
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub spectator: bool
+    pub hidden_perm: bool
+    pub share_self: bool
+    pub share_blocks: i32
+    pub wants_far: bool
+    pub want_max_blocks: i32
+    pub want_min_blocks: i32
+    pub roster_index: i32
+}
+
+@session(per: Owner.Global)
+pub struct GlobalState {
+    pub schema_initialized: bool = false
+    pub dirty_tick_accum: i32 = 0
+    pub dirty_queue: List<DirtyEntry> = []
+    pub total_handshakes: i64 = 0
+    pub total_cached_writes: i64 = 0
+    pub total_dirty_broadcasts: i64 = 0
+    pub far_epoch: i32 = 1
+    pub next_roster_index: i32 = 0
+    pub far_samples: List<FarPlayerSample> = []
+    pub last_diag_store_rows: i64 = -1
+}
+
+// ---- Inter-scope Messages ---------------------------------------------------
+
+@message(region: "handle_net_payload")
+pub struct NetPayloadMsg {
+    pub player: u64
+    pub net_channel: String
+    pub payload: List<u8>
+}
+
+@message(global: "handle_dirty_mark")
+pub struct DirtyMarkMsg {
+    pub dimension: String
+    pub packed_pos: i64
+}
+
+@message(region: "handle_dirty_push")
+pub struct DirtyPushMsg {
+    pub player: u64
+    pub dimension: String
+    pub positions: List<i64>
+}
+
+@message(region: "handle_reload_push")
+pub struct ReloadPushMsg {
+    pub player: u64
+}
+
+@message(region: "handle_far_sample_req")
+pub struct FarSampleReqMsg {
+    pub player: u64
+}
+
+@message(global: "handle_far_sample_rep")
+pub struct FarSampleRepMsg {
+    pub sample: FarPlayerSample
+}
+
+@message(region: "handle_far_frame_push")
+pub struct FarFramePushMsg {
+    pub player: u64
+    pub roster_bytes: List<u8>
+    pub updates_bytes: List<u8>
+    pub epoch: i32
+}
+
+// ---- Net Bridge (Channel Registration & C2S Custom Payloads) ----------------
+
+pub struct NetBridge {}
+
+impl Part for NetBridge {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let play_mask = 1u32 << PROTOCOL_STATE_PLAY
+        // C2S channels
+        try ctx.channel_register(String(CHANNEL_HANDSHAKE), play_mask)
+        try ctx.channel_register(String(CHANNEL_CLIENT_INFO), play_mask)
+        try ctx.channel_register(String(CHANNEL_CHUNK_REQUEST), play_mask)
+        try ctx.channel_register(String(CHANNEL_REGION_SUMMARY_REQ), play_mask)
+        try ctx.channel_register(String(CHANNEL_FAR_PLAYER_PREFS), play_mask)
+        // S2C channels
+        try ctx.channel_register(String(CHANNEL_SESSION_CONFIG), play_mask)
+        try ctx.channel_register(String(CHANNEL_VOXEL_COLUMN), play_mask)
+        try ctx.channel_register(String(CHANNEL_BATCH_RESPONSE), play_mask)
+        try ctx.channel_register(String(CHANNEL_DIRTY_COLUMNS), play_mask)
+        try ctx.channel_register(String(CHANNEL_REGION_SUMMARY), play_mask)
+        try ctx.channel_register(String(CHANNEL_COL_STAMPS), play_mask)
+        try ctx.channel_register(String(CHANNEL_FAR_PLAYER_ROSTER), play_mask)
+        try ctx.channel_register(String(CHANNEL_FAR_PLAYER_UPDATES), play_mask)
+
+        // Initialize SQLite schema off-tick
+        _ = try sql(
+            ctx,
+            String("CREATE TABLE IF NOT EXISTS lod_columns (dim TEXT NOT NULL, cx INTEGER NOT NULL, cz INTEGER NOT NULL, ts INTEGER NOT NULL, raw_len INTEGER NOT NULL, codec INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (dim, cx, cz))"),
+            [],
+            SQL_CB_SCHEMA,
+        )
+        _ = try sql(
+            ctx,
+            String("CREATE TABLE IF NOT EXISTS region_stamps (dim TEXT NOT NULL, rx INTEGER NOT NULL, rz INTEGER NOT NULL, max_ts INTEGER NOT NULL, PRIMARY KEY (dim, rx, rz))"),
+            [],
+            SQL_CB_SCHEMA,
+        )
+        try ctx.log(LOG_LEVEL_INFO, String("lss v0.1.0 loaded (Voxy / LOD Server Support protocol v20, dataVersion=5141)"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_MESSAGE {
+            return none
+        }
+        // Only handle NetCtx incoming custom payloads (scope bits 56..59 == 4)
+        let scope = (token >> 56u64) & 0xFu64
+        if scope != 4u64 {
+            return none
+        }
+        let ctx = NetCtx { token: token }
+        let ok(ch) = ctx.custom_payload_channel() else return none
+        if not ch.starts_with("lss:") {
+            return none
+        }
+        let ok(player) = ctx.connection_player(Connection { raw: CURRENT_CONN }) else return some(0)
+        let msg = NetPayloadMsg {
+            player: player.raw,
+            net_channel: ch,
+            payload: data.copy(),
+        }
+        if let err(e) = ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, NetPayloadMsg.channel(), to_bytes(msg.to_nbt()), 0u32) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+// ---- SQLite Async Completion Bridge -----------------------------------------
+
+pub struct SqlBridge {}
+
+impl Part for SqlBridge {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_ASYNC {
+            return none
+        }
+        let cb = u32.wrap(target)
+        let op = AsyncOp { raw: u64_le(data, 0) }
+        let scope = (token >> 56u64) & 0xFu64
+
+        if cb == SQL_CB_SCHEMA {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                let ok(r) = result(ctx, op) else return some(0)
+                if r.ok {
+                    if let ok(gs_val) = GlobalState.of(ctx) {
+                        var gs = gs_val
+                        gs.schema_initialized = true
+                        if let err(_) = gs.put(ctx) {}
+                    }
+                } else {
+                    if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: SQLite schema error: {r.error}") {}
+                }
+            }
+            return some(0)
+        }
+
+        if cb == SQL_CB_UPSERT {
+            return some(0)
+        }
+
+        if cb == SQL_CB_CLEAR_CACHE {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                let ok(r) = result(ctx, op) else return some(0)
+                if r.ok {
+                    if let ok(gs_val) = GlobalState.of(ctx) {
+                        var gs = gs_val
+                        gs.last_diag_store_rows = 0
+                        if let err(_) = gs.put(ctx) {}
+                    }
+                    if let err(_) = ctx.log(LOG_LEVEL_INFO, String("lss: SQLite LOD cache cleared")) {}
+                }
+            }
+            return some(0)
+        }
+
+        if cb == SQL_CB_DIAG_COUNT {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                let ok(r) = result(ctx, op) else return some(0)
+                if r.ok and not r.rows.is_empty() and not r.rows[0].is_empty() {
+                    if let SqlValue.Int(cnt) = r.rows[0][0] {
+                        if let ok(gs_val) = GlobalState.of(ctx) {
+                            var gs = gs_val
+                            gs.last_diag_store_rows = cnt
+                            if let err(_) = gs.put(ctx) {}
+                        }
+                    }
+                }
+            }
+            return some(0)
+        }
+
+        if cb == SQL_CB_LOOKUP_BATCH and scope == 1u64 {
+            let ctx = RegionCtx { token: token }
+            let ok(r) = result(ctx, op) else return some(0)
+            if let err(e) = finish_sql_lookup_batch(ctx, op, r) {
+                return some(e.code)
+            }
+            return some(0)
+        }
+
+        if cb == SQL_CB_REGION_SUMMARY and scope == 1u64 {
+            let ctx = RegionCtx { token: token }
+            let ok(r) = result(ctx, op) else return some(0)
+            if let err(e) = finish_sql_region_summary(ctx, op, r) {
+                return some(e.code)
+            }
+            return some(0)
+        }
+
+        return none
+    }
+}
+
+// ---- Chunk NBT Reading & SQLite Caching Helpers -----------------------------
+
+fn read_chunk_nbt_bytes(ctx: RegionCtx, chunk: Chunk) -> List<u8>? ! AbiError {
+    let scratch = match ctx.chunk_nbt_read(chunk) {
+        ok(s) => s,
+        err(e) => {
+            if e.code == STATUS_NOT_FOUND or e.code == STATUS_OUT_OF_REGION or e.code == STATUS_STALE_HANDLE {
+                return none
+            }
+            fail e
+        },
+    }
+    var out = List<u8>()
+    var offset = 0u64
+    loop {
+        let slice = match ctx.scratch_read(scratch, offset, SCRATCH_CHUNK_LEN) {
+            ok(b) => b,
+            err(e) => {
+                if let err(_) = ctx.scratch_free(scratch) {}
+                fail e
+            },
+        }
+        if slice.is_empty() {
+            break
+        }
+        out.extend(slice.copy())
+        offset += u64(slice.len())
+        if slice.len() < usize(SCRATCH_CHUNK_LEN) or out.len() >= MAX_CHUNK_NBT_BYTES {
+            break
+        }
+    }
+    if let err(_) = ctx.scratch_free(scratch) {}
+    return some(out)
+}
+
+fn cache_v20_column_sql(ctx: RegionCtx, dim: String, cx: i32, cz: i32, ts: i64, raw_v20: List<u8>) ! AbiError {
+    let (codec, payload) = compress_v20_for_store(raw_v20.copy())
+    let raw_len = i64.wrap(raw_v20.len())
+    _ = try sql(
+        ctx,
+        String("INSERT INTO lod_columns(dim, cx, cz, ts, raw_len, codec, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(dim, cx, cz) DO UPDATE SET ts=excluded.ts, raw_len=excluded.raw_len, codec=excluded.codec, payload=excluded.payload"),
+        [
+            SqlValue.Text(dim.copy()),
+            SqlValue.Int(i64(cx)),
+            SqlValue.Int(i64(cz)),
+            SqlValue.Int(ts),
+            SqlValue.Int(raw_len),
+            SqlValue.Int(i64(codec)),
+            SqlValue.Blob(payload),
+        ],
+        SQL_CB_UPSERT,
+    )
+    let rx = region_coord(cx)
+    let rz = region_coord(cz)
+    _ = try sql(
+        ctx,
+        String("INSERT INTO region_stamps(dim, rx, rz, max_ts) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(dim, rx, rz) DO UPDATE SET max_ts = CASE WHEN excluded.max_ts > region_stamps.max_ts THEN excluded.max_ts ELSE region_stamps.max_ts END"),
+        [
+            SqlValue.Text(dim.copy()),
+            SqlValue.Int(i64(rx)),
+            SqlValue.Int(i64(rz)),
+            SqlValue.Int(ts),
+        ],
+        SQL_CB_UPSERT,
+    )
+}
+
+fn encode_and_cache_loaded_chunk(ctx: RegionCtx, world: World, dim: String, cx: i32, cz: i32, ts: i64) -> List<u8>? ! AbiError {
+    let chunk = match ctx.chunk_at(world, cx, cz) {
+        ok(c) => c,
+        err(_) => return none,
+    }
+    let raw_nbt = (try read_chunk_nbt_bytes(ctx, chunk)) else return none
+    let (min_sy, max_sy) = section_y_bounds_for(dim.copy())
+    let v20_opt = match transcode_chunk_nbt_to_v20(raw_nbt, min_sy, max_sy) {
+        ok(v) => v,
+        err(_) => return none,
+    }
+    let v20 = v20_opt else return none
+    if let err(_) = cache_v20_column_sql(ctx, dim, cx, cz, ts, v20.copy()) {}
+    return some(v20)
+}
+
+// ---- Session Config Push Helper ---------------------------------------------
+
+fn send_session_config_to_player(ctx: RegionCtx, p: Player, ps: mut PlayerState, cfg: Config) ! AbiError {
+    if not ps.handshook {
+        return
+    }
+    let ok(conn) = ctx.player_connection(p) else return
+    let ok(loc) = ctx.player_location(p) else return
+    let ok(dim) = ctx.world_name(World { raw: loc.world }) else return
+    ps.last_dimension = dim.copy()
+
+    let lod_dist = lod_distance_for(cfg.copy(), dim.copy())
+    var has_perm = true
+    if cfg.require_permission {
+        has_perm = match ctx.permission_check(p, String("lss.use")) {
+            ok(v) => v,
+            err(_) => false,
+        }
+    }
+
+    var off_reason = 0
+    var service_ready = true
+    if not cfg.enabled {
+        off_reason = SESSION_FLAG_OFF_SERVER
+        service_ready = false
+    } else if not has_perm {
+        if cfg.show_permission_refusal {
+            off_reason = SESSION_FLAG_OFF_PERMISSION
+        }
+        service_ready = false
+    } else if lod_dist <= 0 {
+        off_reason = SESSION_FLAG_OFF_WORLD
+        service_ready = false
+    }
+
+    let decision = evaluate_handshake(
+        ps.protocol_version,
+        ps.capabilities,
+        cfg.enabled,
+        service_ready,
+        cfg.deny_map_ingestion,
+    )
+    ps.registered = decision.register_player()
+    if not decision.send_session_config() {
+        return
+    }
+
+    let frame = encode_session_config(
+        ps.protocol_version,
+        decision.effective_enabled,
+        off_reason,
+        if decision.effective_enabled { lod_dist } else { 0 },
+        cfg.generation_enabled and decision.effective_enabled,
+        ps.capabilities,
+        cfg.deny_map_ingestion,
+        SERVER_DATA_VERSION,
+    )
+    if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_SESSION_CONFIG), frame) {}
+}
+
+// ---- Incoming C2S Payload Handlers (RegionCtx) ------------------------------
+
+fn handle_net_payload(ctx: RegionCtx, m: NetPayloadMsg) ! AbiError {
+    let p = Player { raw: m.player }
+    let cfg = try Config.get(ctx)
+    var ps = try PlayerState.of(ctx, p)
+
+    if m.net_channel == CHANNEL_HANDSHAKE {
+        let ok(hs) = decode_handshake(m.payload) else return
+        ps.handshook = true
+        ps.protocol_version = hs.protocol_version
+        ps.capabilities = hs.capabilities
+        try send_session_config_to_player(ctx, p, mut ps, cfg)
+        try ps.put(ctx, p)
+        return
+    }
+
+    if m.net_channel == CHANNEL_CLIENT_INFO {
+        if let ok(dv) = decode_client_info(m.payload) {
+            ps.client_data_version = dv
+            try ps.put(ctx, p)
+        }
+        return
+    }
+
+    if m.net_channel == CHANNEL_FAR_PLAYER_PREFS {
+        let ok(prefs) = decode_far_player_prefs(m.payload) else return
+        ps.far_prefs_received = true
+        ps.far_enabled = prefs.enabled
+        ps.far_max_blocks = prefs.max_distance_blocks
+        ps.far_min_blocks = prefs.min_distance_blocks
+        ps.far_share_self = prefs.share_self
+        ps.far_share_blocks = prefs.share_distance_blocks
+        ps.far_roster_sent_epoch = 0
+        try ps.put(ctx, p)
+        return
+    }
+
+    if m.net_channel == CHANNEL_REGION_SUMMARY_REQ {
+        if not ps.registered {
+            return
+        }
+        let ok(req) = decode_region_summary_request(m.payload) else return
+        ps.summary_capable = true
+        let min_rx = req.center_tile_x - req.tile_radius
+        let max_rx = req.center_tile_x + req.tile_radius
+        let min_rz = req.center_tile_z - req.tile_radius
+        let max_rz = req.center_tile_z + req.tile_radius
+        let op = match sql(
+            ctx,
+            String("SELECT rx, rz, max_ts FROM region_stamps WHERE dim = ?1 AND rx >= ?2 AND rx <= ?3 AND rz >= ?4 AND rz <= ?5"),
+            [
+                SqlValue.Text(req.dimension.copy()),
+                SqlValue.Int(i64(min_rx)),
+                SqlValue.Int(i64(max_rx)),
+                SqlValue.Int(i64(min_rz)),
+                SqlValue.Int(i64(max_rz)),
+            ],
+            SQL_CB_REGION_SUMMARY,
+        ) {
+            ok(h) => h,
+            err(_) => {
+                try ps.put(ctx, p)
+                return
+            },
+        }
+        if ps.pending_summaries.len() >= 8 {
+            _ = ps.pending_summaries.remove(0)
+        }
+        ps.pending_summaries.push(PendingSummary {
+            op: op.raw,
+            player: p.raw,
+            dimension: req.dimension,
+            center_tile_x: req.center_tile_x,
+            center_tile_z: req.center_tile_z,
+            tile_radius: req.tile_radius,
+        })
+        try ps.put(ctx, p)
+        return
+    }
+
+    if m.net_channel == CHANNEL_CHUNK_REQUEST {
+        if not ps.registered or not cfg.enabled {
+            return
+        }
+        let ok(req) = decode_batch_chunk_request(m.payload) else return
+        let ok(conn) = ctx.player_connection(p) else return
+        let ok(loc) = ctx.player_location(p) else return
+        let world = World { raw: loc.world }
+        let ok(dim) = ctx.world_name(world) else return
+        let lod_dist = lod_distance_for(cfg.copy(), dim.copy())
+        if lod_dist <= 0 {
+            return
+        }
+        let player_cx = i32.wrap(i64.saturate(loc.x)) >> 4
+        let player_cz = i32.wrap(i64.saturate(loc.z)) >> 4
+        let max_range = lod_dist + 32
+        let now_sec = (try ctx.server_now_millis()) / 1000i64
+        let allow_zstd = cfg.zstd_columns and ((ps.capabilities & CAPABILITY_ZSTD_COLUMNS) != 0)
+        let col_budget = usize.wrap(cfg.max_columns_per_batch_per_player.max(1).min(128))
+
+        var mem_sent: usize = 0
+        var need_sql_pos = List<i64>()
+        var need_sql_ts = List<i64>()
+
+        for i in 0..req.packed_positions.len() {
+            let packed = req.packed_positions[i]
+            let client_ts = req.client_timestamps[i]
+            let cx = unpack_x(packed)
+            let cz = unpack_z(packed)
+            if chebyshev_distance(cx, cz, player_cx, player_cz) > max_range {
+                continue
+            }
+            if mem_sent < col_budget {
+                if let v20 = try encode_and_cache_loaded_chunk(ctx, world, dim.copy(), cx, cz, now_sec) {
+                    if client_ts > 0i64 and client_ts >= now_sec {
+                        need_sql_pos.push(packed)
+                        need_sql_ts.push(client_ts)
+                    } else {
+                        let (codec, body) = compress_v20_for_store(v20)
+                        if let ok((wire_codec, wire_body)) = prepare_for_client(codec, body, allow_zstd) {
+                            if let ok(pkt) = encode_voxel_column_framed(cx, cz, dim.copy(), now_sec, COLUMN_SOURCE_IN_MEMORY, wire_codec, wire_body) {
+                                if let ok = ctx.custom_payload_send(conn, String(CHANNEL_VOXEL_COLUMN), pkt.copy()) {
+                                    ps.cols_sent_mem += 1
+                                    ps.bytes_sent += i64.wrap(pkt.len())
+                                    mem_sent += 1
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+            if need_sql_pos.len() < SQL_LOOKUP_BATCH_LIMIT {
+                need_sql_pos.push(packed)
+                need_sql_ts.push(client_ts)
+            }
+        }
+
+        if not need_sql_pos.is_empty() and ps.pending_lookups.len() < 16 {
+            var sql_str = String("SELECT cx, cz, ts, codec, payload FROM lod_columns WHERE dim = ?1 AND (")
+            var params = List<SqlValue>()
+            params.push(SqlValue.Text(dim.copy()))
+            for i in 0..need_sql_pos.len() {
+                if i > 0 {
+                    sql_str.push_str(" OR ")
+                }
+                let p_x = i * 2 + 2
+                let p_z = i * 2 + 3
+                sql_str.push_str("(cx = ?{p_x} AND cz = ?{p_z})")
+                params.push(SqlValue.Int(i64(unpack_x(need_sql_pos[i]))))
+                params.push(SqlValue.Int(i64(unpack_z(need_sql_pos[i]))))
+            }
+            sql_str.push_str(")")
+
+            if let ok(op) = sql(ctx, sql_str, params, SQL_CB_LOOKUP_BATCH) {
+                ps.pending_lookups.push(PendingLookup {
+                    op: op.raw,
+                    player: p.raw,
+                    dimension: dim,
+                    positions: need_sql_pos,
+                    client_timestamps: need_sql_ts,
+                })
+            }
+        }
+
+        try ps.put(ctx, p)
+    }
+}
+
+// ---- SQLite Lookup & Region Summary Callbacks (RegionCtx) -------------------
+
+fn find_player_with_lookup(ctx: RegionCtx, op_raw: u64) -> (Player, PendingLookup)? ! AbiError {
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        var ps = match PlayerState.of(ctx, p) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        for i in 0..ps.pending_lookups.len() {
+            if ps.pending_lookups[i].op == op_raw {
+                let item = ps.pending_lookups.remove(i)
+                try ps.put(ctx, p)
+                return some((p, item))
+            }
+        }
+    }
+    return none
+}
+
+fn finish_sql_lookup_batch(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError {
+    let (p, req) = (try find_player_with_lookup(ctx, op.raw)) else return
+    if not r.ok {
+        return
+    }
+    let cfg = try Config.get(ctx)
+    var ps = try PlayerState.of(ctx, p)
+    if not ps.registered {
+        return
+    }
+    let ok(conn) = ctx.player_connection(p) else return
+    let allow_zstd = cfg.zstd_columns and ((ps.capabilities & CAPABILITY_ZSTD_COLUMNS) != 0)
+    let col_budget = usize.wrap(cfg.max_columns_per_batch_per_player.max(1).min(128))
+
+    var found_ts = LinkedMap<i64, i64>()
+    var found_codec = LinkedMap<i64, u8>()
+    var found_blob = LinkedMap<i64, List<u8>>()
+    for row in r.rows {
+        if row.len() < 5 { continue }
+        let SqlValue.Int(cx_i64) = row[0] else continue
+        let SqlValue.Int(cz_i64) = row[1] else continue
+        let SqlValue.Int(ts) = row[2] else continue
+        let SqlValue.Int(cod_i64) = row[3] else continue
+        let SqlValue.Blob(blob) = row[4] else continue
+        let packed = pack_position(i32.wrap(cx_i64), i32.wrap(cz_i64))
+        found_ts.insert(packed, ts)
+        found_codec.insert(packed, u8.wrap(cod_i64))
+        found_blob.insert(packed, blob.copy())
+    }
+
+    var resp_types = List<u8>()
+    var resp_positions = List<i64>()
+    var stamp_positions = List<i64>()
+    var stamp_seconds = List<i64>()
+    var sent_cols: usize = 0
+    var gen_queued: i32 = 0
+    let gen_limit = cfg.max_gen_tickets_per_batch.max(0).min(16)
+    let world_opt: World? = match ctx.world_by_name(req.dimension.copy()) {
+        ok(w) => some(w),
+        err(_) => none,
+    }
+
+    for i in 0..req.positions.len() {
+        let packed = req.positions[i]
+        let client_ts = req.client_timestamps[i]
+        if let ts = found_ts.find(packed) {
+            if client_ts > 0i64 and client_ts >= ts {
+                resp_types.push(RESPONSE_UP_TO_DATE)
+                resp_positions.push(packed)
+                ps.up_to_date_sent += 1
+                if ps.summary_capable and ts > 0i64 {
+                    stamp_positions.push(packed)
+                    stamp_seconds.push(ts)
+                }
+            } else if sent_cols < col_budget {
+                let cod = found_codec.get(packed) ?? 0u8
+                if let blob = found_blob.find(packed) {
+                    if let ok((wire_cod, wire_body)) = prepare_for_client(cod, blob.copy(), allow_zstd) {
+                        if let ok(pkt) = encode_voxel_column_framed(
+                            unpack_x(packed),
+                            unpack_z(packed),
+                            req.dimension.copy(),
+                            ts,
+                            COLUMN_SOURCE_STORE,
+                            wire_cod,
+                            wire_body,
+                        ) {
+                            if let ok = ctx.custom_payload_send(conn, String(CHANNEL_VOXEL_COLUMN), pkt.copy()) {
+                                ps.cols_sent_store += 1
+                                ps.bytes_sent += i64.wrap(pkt.len())
+                                sent_cols += 1
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if cfg.generation_enabled and gen_queued < gen_limit {
+                if let world = world_opt {
+                    let bx = unpack_x(packed) * 16
+                    let bz = unpack_z(packed) * 16
+                    match ctx.terrain_request(world, bx, bz) {
+                        ok => {
+                            gen_queued += 1
+                            ps.gen_requested += 1
+                        },
+                        err(e) => {
+                            if e.code == STATUS_BUDGET_EXCEEDED {
+                                gen_queued = gen_limit
+                            }
+                        },
+                    }
+                }
+            } else if not cfg.generation_enabled {
+                resp_types.push(RESPONSE_NOT_GENERATED)
+                resp_positions.push(packed)
+                ps.not_gen_sent += 1
+            }
+        }
+    }
+
+    if not resp_types.is_empty() {
+        let batch_pkt = encode_batch_response(resp_types, resp_positions)
+        if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_BATCH_RESPONSE), batch_pkt) {}
+    }
+    if not stamp_positions.is_empty() {
+        if let ok(stamps_pkt) = encode_col_stamps(req.dimension.copy(), stamp_positions, stamp_seconds) {
+            if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_COL_STAMPS), stamps_pkt) {}
+        }
+    }
+    try ps.put(ctx, p)
+}
+
+fn find_player_with_summary(ctx: RegionCtx, op_raw: u64) -> (Player, PendingSummary)? ! AbiError {
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        var ps = match PlayerState.of(ctx, p) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        for i in 0..ps.pending_summaries.len() {
+            if ps.pending_summaries[i].op == op_raw {
+                let item = ps.pending_summaries.remove(i)
+                try ps.put(ctx, p)
+                return some((p, item))
+            }
+        }
+    }
+    return none
+}
+
+fn finish_sql_region_summary(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError {
+    let (p, req) = (try find_player_with_summary(ctx, op.raw)) else return
+    if not r.ok {
+        return
+    }
+    let ok(conn) = ctx.player_connection(p) else return
+    var stamps_by_region = LinkedMap<i64, i64>()
+    for row in r.rows {
+        if row.len() < 3 { continue }
+        let SqlValue.Int(rx) = row[0] else continue
+        let SqlValue.Int(rz) = row[1] else continue
+        let SqlValue.Int(ts) = row[2] else continue
+        stamps_by_region.insert(pack_position(i32.wrap(rx), i32.wrap(rz)), ts)
+    }
+    let r_rad = req.tile_radius
+    let side = usize.wrap(2 * r_rad + 1)
+    var grid = List<i64>()
+    grid.reserve(side * side)
+    var dz = -r_rad
+    while dz <= r_rad {
+        var dx = -r_rad
+        while dx <= r_rad {
+            let key = pack_position(req.center_tile_x + dx, req.center_tile_z + dz)
+            grid.push(stamps_by_region.get(key) ?? STAMP_NO_REGION)
+            dx += 1
+        }
+        dz += 1
+    }
+    let summary = RegionSummary {
+        dimension: req.dimension,
+        center_tile_x: req.center_tile_x,
+        center_tile_z: req.center_tile_z,
+        tile_radius: r_rad,
+        stamp_seconds: grid,
+    }
+    if let ok(pkt) = encode_region_summary(summary) {
+        if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_REGION_SUMMARY), pkt) {}
+    }
+}
+
+// ---- World Events: Auto-Cache on chunk_load & Dirty Tracking ----------------
+
+@on("chunk_load", priority: Priority.Observe)
+pub fn on_chunk_load(ctx: RegionCtx, e: Event) ! AbiError {
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled or not cfg.cache_on_chunk_load {
+        return
+    }
+    let world_raw = e.get<u64>("world") else return
+    let chunk_raw = e.get<u64>("chunk") else return
+    let world = World { raw: world_raw }
+    let chunk = Chunk { raw: chunk_raw }
+    let ok(dim) = ctx.world_name(world) else return
+    if lod_distance_for(cfg, dim.copy()) <= 0 {
+        return
+    }
+    let raw_nbt = (try read_chunk_nbt_bytes(ctx, chunk)) else return
+    let (cx, cz) = extract_chunk_coords(raw_nbt.copy()) else return
+    let (min_sy, max_sy) = section_y_bounds_for(dim.copy())
+    let ok(some(v20)) = transcode_chunk_nbt_to_v20(raw_nbt, min_sy, max_sy) else return
+    let now_sec = (try ctx.server_now_millis()) / 1000i64
+    if let err(_) = cache_v20_column_sql(ctx, dim, cx, cz, now_sec, v20) {}
+}
+
+fn extract_chunk_coords(nbt_bytes: List<u8>) -> (i32, i32)? {
+    var at: usize = 0
+    let tag = if nbt_bytes.len() >= 3 and nbt_bytes[0] == 10u8 and nbt_bytes[1] == 0u8 and nbt_bytes[2] == 0u8 {
+        match decode_named(nbt_bytes.copy(), mut at) {
+            ok((_, t)) => t,
+            err(_) => return none,
+        }
+    } else {
+        match decode_any(nbt_bytes, mut at) {
+            ok(t) => t,
+            err(_) => return none,
+        }
+    }
+    let Tag.Compound(m) = tag else return none
+    let Tag.Int(cx) = m.find(String("xPos")) else return none
+    let Tag.Int(cz) = m.find(String("zPos")) else return none
+    return some((cx, cz))
+}
+
+fn mark_block_dirty(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled {
+        return
+    }
+    let ok(dim) = ctx.world_name(world) else return
+    if lod_distance_for(cfg, dim.copy()) <= 0 {
+        return
+    }
+    let cx = pos.x >> 4
+    let cz = pos.z >> 4
+    let now_sec = (try ctx.server_now_millis()) / 1000i64
+    if let err(_) = encode_and_cache_loaded_chunk(ctx, world, dim.copy(), cx, cz, now_sec) {}
+    let msg = DirtyMarkMsg {
+        dimension: dim,
+        packed_pos: pack_position(cx, cz),
+    }
+    if let err(_) = msg.send(ctx, To.Global, Delivery {}) {}
+}
+
+@on("block_break", priority: Priority.Observe)
+pub fn on_block_break(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let pos = e.get<BlockPos>("pos") else return
+    let ok(loc) = ctx.player_location(p) else return
+    try mark_block_dirty(ctx, World { raw: loc.world }, pos)
+}
+
+@on("block_place", priority: Priority.Observe)
+pub fn on_block_place(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let pos = e.get<BlockPos>("pos") else return
+    let ok(loc) = ctx.player_location(p) else return
+    try mark_block_dirty(ctx, World { raw: loc.world }, pos)
+}
+
+@on("explosion", priority: Priority.Observe)
+pub fn on_explosion(ctx: RegionCtx, e: Event) ! AbiError {
+    let world_raw = e.get<u64>("world") else return
+    let blocks = e.get<List<BlockPos>>("blocks") else return
+    let world = World { raw: world_raw }
+    var seen = LinkedMap<i64, bool>()
+    for b in blocks {
+        let key = pack_position(b.x >> 4, b.z >> 4)
+        if not seen.contains(key) {
+            seen.insert(key, true)
+            try mark_block_dirty(ctx, world, b)
+        }
+    }
+}
+
+@on("piston_move", priority: Priority.Observe)
+pub fn on_piston_move(ctx: RegionCtx, e: Event) ! AbiError {
+    let world_raw = e.get<u64>("world") else return
+    let pos = e.get<BlockPos>("pos") else return
+    try mark_block_dirty(ctx, World { raw: world_raw }, pos)
+}
+
+@on("falling_block_land", priority: Priority.Observe)
+pub fn on_falling_land(ctx: RegionCtx, e: Event) ! AbiError {
+    let world_raw = e.get<u64>("world") else return
+    let pos = e.get<BlockPos>("pos") else return
+    try mark_block_dirty(ctx, World { raw: world_raw }, pos)
+}
+
+@on("player_change_world", priority: Priority.Observe)
+pub fn on_world_change(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let cfg = try Config.get(ctx)
+    var ps = try PlayerState.of(ctx, p)
+    if ps.handshook {
+        ps.far_roster_sent_epoch = 0
+        try send_session_config_to_player(ctx, p, mut ps, cfg)
+        try ps.put(ctx, p)
+    }
+}
+
+@on("player_quit", priority: Priority.Observe)
+pub fn on_player_quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    var ps = try PlayerState.of(ctx, p)
+    ps.registered = false
+    ps.pending_lookups.clear()
+    ps.pending_summaries.clear()
+    try ps.put(ctx, p)
+}
+
+// ---- Dirty Column Broadcasts (Global -> Region) -----------------------------
+
+fn handle_dirty_mark(ctx: GlobalCtx, m: DirtyMarkMsg) ! AbiError {
+    var gs = try GlobalState.of(ctx)
+    for existing in gs.dirty_queue {
+        if existing.packed_pos == m.packed_pos and existing.dimension == m.dimension {
+            return
+        }
+    }
+    if gs.dirty_queue.len() < 10240 {
+        gs.dirty_queue.push(DirtyEntry {
+            dimension: m.dimension.copy(),
+            packed_pos: m.packed_pos,
+        })
+        try gs.put(ctx)
+    }
+}
+
+@every(ticks: 20)
+pub fn tick_broadcast(ctx: GlobalCtx) ! AbiError {
+    let cfg = try Config.get(ctx)
+    var gs = try GlobalState.of(ctx)
+    gs.dirty_tick_accum += 20
+    let interval = cfg.dirty_broadcast_interval_ticks
+    if interval <= 0 {
+        if not gs.dirty_queue.is_empty() {
+            gs.dirty_queue.clear()
+            try gs.put(ctx)
+        }
+        return
+    }
+    if gs.dirty_tick_accum < interval or gs.dirty_queue.is_empty() {
+        try gs.put(ctx)
+        return
+    }
+    gs.dirty_tick_accum = 0
+    var by_dim = LinkedMap<String, List<i64>>()
+    for item in gs.dirty_queue {
+        var next = List<i64>()
+        if let list = by_dim.find(item.dimension.copy()) {
+            next = list.copy()
+        }
+        next.push(item.packed_pos)
+        by_dim.insert(item.dimension.copy(), next)
+    }
+    gs.dirty_queue.clear()
+    gs.total_dirty_broadcasts += 1
+    try gs.put(ctx)
+
+    let players = try ctx.server_players()
+    for (dim, positions) in by_dim {
+        for info in players {
+            let p = Player { raw: info.player }
+            let msg = DirtyPushMsg {
+                player: p.raw,
+                dimension: dim.copy(),
+                positions: positions.copy(),
+            }
+            if let err(_) = msg.send(ctx, To.Player(p), Delivery {}) {}
+        }
+    }
+}
+
+fn handle_dirty_push(ctx: RegionCtx, m: DirtyPushMsg) ! AbiError {
+    let p = Player { raw: m.player }
+    let ps = try PlayerState.of(ctx, p)
+    if not ps.registered or ps.last_dimension != m.dimension {
+        return
+    }
+    let ok(conn) = ctx.player_connection(p) else return
+    let pkt = encode_dirty_columns(m.positions)
+    if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_DIRTY_COLUMNS), pkt) {}
+}
+
+fn handle_reload_push(ctx: RegionCtx, m: ReloadPushMsg) ! AbiError {
+    let p = Player { raw: m.player }
+    let cfg = try Config.get(ctx)
+    var ps = try PlayerState.of(ctx, p)
+    if ps.handshook {
+        try send_session_config_to_player(ctx, p, mut ps, cfg)
+        try ps.put(ctx, p)
+    }
+}
+
+// ---- Far Players Broadcast Service ------------------------------------------
+
+@every(ticks: 10)
+pub fn tick_far_players(ctx: GlobalCtx) ! AbiError {
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled or cfg.far_players_mode == "off" {
+        return
+    }
+    let players = try ctx.server_players()
+    if players.len() < 2 {
+        return
+    }
+    for info in players {
+        let p = Player { raw: info.player }
+        if let err(_) = (FarSampleReqMsg { player: p.raw }).send(ctx, To.Player(p), Delivery {}) {}
+    }
+
+    var gs = try GlobalState.of(ctx)
+    if gs.far_samples.len() < 2 {
+        return
+    }
+    let mode = cfg.far_players_mode
+    let max_srv = cfg.far_players_max_blocks.max(128)
+    let min_srv = cfg.far_players_min_blocks.max(0)
+
+    var live_samples = List<FarPlayerSample>()
+    for s in gs.far_samples {
+        var is_online = false
+        for info in players {
+            if info.player == s.player {
+                is_online = true
+                break
+            }
+        }
+        if is_online {
+            live_samples.push(s.copy())
+        }
+    }
+    gs.far_samples = live_samples.copy()
+    try gs.put(ctx)
+
+    for viewer in live_samples {
+        if not viewer.wants_far {
+            continue
+        }
+        let eff_max = viewer.want_max_blocks.min(max_srv)
+        let eff_min = viewer.want_min_blocks.max(min_srv)
+        if eff_max <= eff_min {
+            continue
+        }
+        var roster_entries = List<FarRosterEntry>()
+        var update_entries = List<FarUpdateEntry>()
+        for target in live_samples {
+            if target.player == viewer.player or target.dimension != viewer.dimension {
+                continue
+            }
+            if target.spectator and not cfg.far_players_send_spectators {
+                continue
+            }
+            if cfg.far_players_hide_permission_holders and target.hidden_perm {
+                continue
+            }
+            if mode == "opt_in" and not target.share_self {
+                continue
+            }
+            if mode == "on" and not target.share_self {
+                continue
+            }
+            if mode == "required" and target.hidden_perm and not target.share_self {
+                continue
+            }
+            let dx = target.x - viewer.x
+            let dz = target.z - viewer.z
+            let dist_sq = dx * dx + dz * dz
+            let cap_dist = if mode == "required" and not target.hidden_perm {
+                eff_max
+            } else {
+                eff_max.min(target.share_blocks.max(0))
+            }
+            let min_sq = f64(eff_min) * f64(eff_min)
+            let max_sq = f64(cap_dist) * f64(cap_dist)
+            if dist_sq < min_sq or dist_sq > max_sq {
+                continue
+            }
+            roster_entries.push(FarRosterEntry {
+                index: target.roster_index,
+                uuid_msb: target.uuid_msb,
+                uuid_lsb: target.uuid_lsb,
+                name: target.name.copy(),
+            })
+            update_entries.push(FarUpdateEntry {
+                roster_index: target.roster_index,
+                quant_x: quantize_pos(target.x),
+                quant_y: quantize_pos(target.y),
+                quant_z: quantize_pos(target.z),
+                yaw: quantize_angle(target.yaw),
+                head_yaw: quantize_angle(target.yaw),
+                pitch: quantize_angle(target.pitch),
+                pose_flags: 0u8,
+                vel_x: quantize_vel(target.vx),
+                vel_y: quantize_vel(target.vy),
+                vel_z: quantize_vel(target.vz),
+            })
+        }
+        if not update_entries.is_empty() {
+            let roster_bytes = encode_far_player_roster(gs.far_epoch, true, roster_entries, [])
+            let updates_bytes = encode_far_player_updates(gs.far_epoch, viewer.dimension.copy(), cfg.far_players_cadence_ticks.max(1), update_entries)
+            if let err(_) = (FarFramePushMsg {
+                player: viewer.player,
+                roster_bytes: roster_bytes,
+                updates_bytes: updates_bytes,
+                epoch: gs.far_epoch,
+            }).send(ctx, To.Player(Player { raw: viewer.player }), Delivery {}) {}
+        }
+    }
+}
+
+fn handle_far_sample_req(ctx: RegionCtx, m: FarSampleReqMsg) ! AbiError {
+    let p = Player { raw: m.player }
+    let ok(loc) = ctx.player_location(p) else return
+    let ok(dim) = ctx.world_name(World { raw: loc.world }) else return
+    let ok(name) = ctx.player_name(p) else return
+    let ok(uuid) = ctx.player_uuid(p) else return
+    let gm = match ctx.player_game_mode(p) {
+        ok(v) => v,
+        err(_) => 0u32,
+    }
+    let hidden_perm = match ctx.permission_check(p, String("lss.farplayers.hidden")) {
+        ok(v) => v,
+        err(_) => false,
+    }
+    let ps = try PlayerState.of(ctx, p)
+    let wants_far = ps.registered and
+        ((ps.capabilities & CAPABILITY_FAR_PLAYERS) != 0) and
+        (not ps.far_prefs_received or ps.far_enabled)
+    let sample = FarPlayerSample {
+        player: p.raw,
+        uuid_msb: i64.wrap(uuid.most),
+        uuid_lsb: i64.wrap(uuid.least),
+        name: name,
+        dimension: dim,
+        x: loc.x,
+        y: loc.y,
+        z: loc.z,
+        yaw: loc.yaw,
+        pitch: loc.pitch,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        spectator: gm == GAME_MODE_SPECTATOR,
+        hidden_perm: hidden_perm,
+        share_self: if ps.far_prefs_received { ps.far_share_self } else { true },
+        share_blocks: if ps.far_prefs_received { ps.far_share_blocks } else { 2048 },
+        wants_far: wants_far,
+        want_max_blocks: ps.far_max_blocks,
+        want_min_blocks: ps.far_min_blocks,
+        roster_index: 0,
+    }
+    if let err(_) = (FarSampleRepMsg { sample: sample }).send(ctx, To.Global, Delivery {}) {}
+}
+
+fn handle_far_sample_rep(ctx: GlobalCtx, m: FarSampleRepMsg) ! AbiError {
+    var gs = try GlobalState.of(ctx)
+    var updated = m.sample.copy()
+    var found = false
+    for i in 0..gs.far_samples.len() {
+        if gs.far_samples[i].player == updated.player {
+            updated.roster_index = gs.far_samples[i].roster_index
+            updated.vx = (updated.x - gs.far_samples[i].x) * 2.0
+            updated.vy = (updated.y - gs.far_samples[i].y) * 2.0
+            updated.vz = (updated.z - gs.far_samples[i].z) * 2.0
+            gs.far_samples[i] = updated.copy()
+            found = true
+            break
+        }
+    }
+    if not found {
+        updated.roster_index = gs.next_roster_index
+        gs.next_roster_index += 1
+        gs.far_samples.push(updated)
+    }
+    try gs.put(ctx)
+}
+
+fn handle_far_frame_push(ctx: RegionCtx, m: FarFramePushMsg) ! AbiError {
+    let p = Player { raw: m.player }
+    var ps = try PlayerState.of(ctx, p)
+    if not ps.registered or ((ps.capabilities & CAPABILITY_FAR_PLAYERS) == 0) {
+        return
+    }
+    let ok(conn) = ctx.player_connection(p) else return
+    if ps.far_roster_sent_epoch != m.epoch {
+        if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_FAR_PLAYER_ROSTER), m.roster_bytes) {}
+        ps.far_roster_sent_epoch = m.epoch
+        try ps.put(ctx, p)
+    }
+    if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_FAR_PLAYER_UPDATES), m.updates_bytes) {}
+}
+
+// ---- Commands (/lsslod and /vsslod) -----------------------------------------
+
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let sub_arg = arg_spec("sub", "word", LinkedMap<String, Tag>(), false)
+        _ = try ctx.command_register(command_spec([String("lsslod"), String("vsslod")], [sub_arg], 0, "lss.admin", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if not is_command(kind) {
+            return none
+        }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "lsslod" and cmd.command != "vsslod" {
+            return none
+        }
+        let sub = match arg_text(cmd, "sub") {
+            ok(opt) => opt ?? String("help"),
+            err(_) => String("help"),
+        }
+        let ctx = GlobalCtx { token: token }
+        if let err(e) = run_command_global(ctx, sub) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+fn format_help() -> Text {
+    return Text.plain("LSS v0.1.0 (Voxy / LOD Server Support protocol v20): /lsslod <stats|diag|reload|clearcache|help>")
+}
+
+fn run_command_global(ctx: GlobalCtx, sub: String) ! AbiError {
+    let cfg = try Config.get(ctx)
+    let gs = try GlobalState.of(ctx)
+    if sub == "diag" or sub == "stats" {
+        if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
+        let msg = "LSS diag: enabled={cfg.enabled} proto=v{PROTOCOL_VERSION} dataVersion={SERVER_DATA_VERSION} dist(OW={cfg.lod_distance_overworld},N={cfg.lod_distance_nether},E={cfg.lod_distance_end}) zstd={cfg.zstd_columns} gen={cfg.generation_enabled} farPlayers={cfg.far_players_mode} dirtyQueued={gs.dirty_queue.len()} dirtyBroadcasts={gs.total_dirty_broadcasts} storeRows={gs.last_diag_store_rows}"
+        try reply(ctx, Text.plain(msg), false)
+        return
+    }
+    if sub == "reload" {
+        for info in try ctx.server_players() {
+            let p = Player { raw: info.player }
+            if let err(_) = (ReloadPushMsg { player: p.raw }).send(ctx, To.Player(p), Delivery {}) {}
+        }
+        try reply(ctx, Text.plain("LSS: pushed updated session config to all online players."), false)
+        return
+    }
+    if sub == "clearcache" {
+        _ = try sql(ctx, String("DELETE FROM lod_columns"), [], SQL_CB_CLEAR_CACHE)
+        _ = try sql(ctx, String("DELETE FROM region_stamps"), [], SQL_CB_CLEAR_CACHE)
+        try reply(ctx, Text.plain("LSS: queued SQLite LOD cache wipe."), false)
+        return
+    }
+    try reply(ctx, format_help(), false)
+}

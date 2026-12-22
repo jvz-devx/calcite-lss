@@ -1,0 +1,5 @@
+id = "lss"
+name = "LOD Server Support"
+version = "0.1.0"
+api_version = "1.7"
+capabilities = ["events", "commands", "world_write", "persistence", "sqlite", "modded_clients"]

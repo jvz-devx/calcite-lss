@@ -1,0 +1,287 @@
+/// Minecraft wire-format primitives (FriendlyByteBuf / LSS WireBytes parity).
+///
+/// All readers are strictly bounds-checked and return `WireError` instead of
+/// panicking or allocating from untrusted wire-claimed counts.
+module src.wire_bytes
+
+pub const MAX_VARINT_BYTES: usize = 5
+pub const MAX_VARLONG_BYTES: usize = 10
+
+pub enum WireError {
+    Malformed(String)
+}
+
+pub fn wire_err(msg: String) -> WireError {
+    return WireError.Malformed(msg.copy())
+}
+
+pub fn varint_size(value: i32) -> usize {
+    var u = u32.wrap(value)
+    var size: usize = 1
+    while (u & 0xFFFFFF80u32) != 0u32 {
+        size += 1
+        u = u >> 7u32
+    }
+    return size
+}
+
+/// Chunk coordinate packing: `((cx as i64) << 32) | ((cz as u32) as i64)`.
+/// Bit-identical to `dev.vox.lss.common.PositionUtil.packPosition`.
+pub fn pack_position(cx: i32, cz: i32) -> i64 {
+    let hi = u64.wrap(i64(cx)) << 32u64
+    let lo = u64(u32.wrap(cz))
+    return i64.wrap(hi | lo)
+}
+
+pub fn unpack_x(packed: i64) -> i32 {
+    return i32.wrap(u64.wrap(packed) >> 32u64)
+}
+
+pub fn unpack_z(packed: i64) -> i32 {
+    return i32.wrap(u64.wrap(packed) & 0xFFFFFFFFu64)
+}
+
+pub fn region_coord(chunk_coord: i32) -> i32 {
+    return chunk_coord >> 5
+}
+
+pub fn pack_region_of(packed: i64) -> i64 {
+    return pack_position(region_coord(unpack_x(packed)), region_coord(unpack_z(packed)))
+}
+
+pub fn chebyshev_distance(x1: i32, z1: i32, x2: i32, z2: i32) -> i32 {
+    let dx = (i64(x1) - i64(x2)).abs()
+    let dz = (i64(z1) - i64(z2)).abs()
+    let d = if dx > dz { dx } else { dz }
+    if d > 2147483647i64 {
+        return 2147483647i32
+    }
+    return i32.wrap(d)
+}
+
+pub fn is_out_of_range(packed: i64, player_cx: i32, player_cz: i32, distance: i32) -> bool {
+    return chebyshev_distance(unpack_x(packed), unpack_z(packed), player_cx, player_cz) > distance
+}
+
+pub struct WireReader {
+    pub data: List<u8>
+    pub pos: usize = 0
+}
+
+impl WireReader {
+    pub fn new(data: List<u8>) -> WireReader {
+        return WireReader { data: data.copy(), pos: 0 }
+    }
+
+    pub fn remaining(self) -> usize {
+        return self.data.len() - self.pos
+    }
+
+    fn need(self, n: usize, what: str) ! WireError {
+        if self.remaining() < n {
+            fail WireError.Malformed("truncated {what}: need {n}, have {self.remaining()}")
+        }
+    }
+
+    pub fn read_u8(mut self) -> u8 ! WireError {
+        try self.need(1, "byte")
+        let v = self.data[self.pos]
+        self.pos += 1
+        return v
+    }
+
+    pub fn read_i8(mut self) -> i8 ! WireError {
+        return i8.wrap(try self.read_u8())
+    }
+
+    pub fn read_bool(mut self) -> bool ! WireError {
+        return (try self.read_u8()) != 0u8
+    }
+
+    pub fn read_i16(mut self) -> i16 ! WireError {
+        try self.need(2, "short")
+        let b0 = u32(self.data[self.pos])
+        let b1 = u32(self.data[self.pos + 1])
+        self.pos += 2
+        return i16.wrap((b0 << 8u32) | b1)
+    }
+
+    pub fn read_i32(mut self) -> i32 ! WireError {
+        try self.need(4, "int")
+        let b0 = u32(self.data[self.pos])
+        let b1 = u32(self.data[self.pos + 1])
+        let b2 = u32(self.data[self.pos + 2])
+        let b3 = u32(self.data[self.pos + 3])
+        self.pos += 4
+        return i32.wrap((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+    }
+
+    pub fn read_i64(mut self) -> i64 ! WireError {
+        try self.need(8, "long")
+        var v = 0u64
+        for i in 0usize..8 {
+            v = (v << 8u64) | u64(self.data[self.pos + i])
+        }
+        self.pos += 8
+        return i64.wrap(v)
+    }
+
+    pub fn read_varint(mut self) -> i32 ! WireError {
+        var value = 0u32
+        for i in 0..5 {
+            let b = try self.read_u8()
+            value = value | (u32(b & 0x7Fu8) << u32.wrap(7 * i))
+            if (b & 0x80u8) == 0u8 {
+                return i32.wrap(value)
+            }
+        }
+        fail WireError.Malformed(String("VarInt wider than 5 bytes"))
+    }
+
+    pub fn read_varint_count(mut self, what: str) -> i32 ! WireError {
+        let v = try self.read_varint()
+        if v < 0 {
+            fail WireError.Malformed("negative {what}: {v}")
+        }
+        return v
+    }
+
+    pub fn read_zig_varlong(mut self) -> i64 ! WireError {
+        var zig = 0u64
+        var shift = 0u64
+        loop {
+            let b = try self.read_u8()
+            zig = zig | (u64(b & 0x7Fu8) << shift)
+            if (b & 0x80u8) == 0u8 {
+                break
+            }
+            shift += 7u64
+            if shift >= 64u64 {
+                fail WireError.Malformed(String("VarLong too long"))
+            }
+        }
+        let shifted = zig >> 1u64
+        let sign = 0u64.wrapping_sub(zig & 1u64)
+        return i64.wrap(shifted ^ sign)
+    }
+
+    pub fn read_bytes(mut self, n: usize) -> List<u8> ! WireError {
+        try self.need(n, "bytes")
+        let slice = self.data[self.pos..(self.pos + n)].copy()
+        self.pos += n
+        return slice
+    }
+
+    pub fn read_byte_array(mut self, max_bytes: usize) -> List<u8> ! WireError {
+        let len = try self.read_varint_count("byte array length")
+        if usize.wrap(len) > max_bytes {
+            fail WireError.Malformed("byte array length {len} exceeds cap {max_bytes}")
+        }
+        return try self.read_bytes(usize.wrap(len))
+    }
+
+    pub fn read_utf(mut self, max_bytes: usize) -> String ! WireError {
+        let len = try self.read_varint_count("string length")
+        if usize.wrap(len) > max_bytes {
+            fail WireError.Malformed("string length {len} exceeds cap {max_bytes}")
+        }
+        let raw = try self.read_bytes(usize.wrap(len))
+        let text = String.from_utf8(raw) else fail WireError.Malformed(String("invalid UTF-8"))
+        return text
+    }
+
+    pub fn require_drained(self, what: str) ! WireError {
+        if self.remaining() != 0 {
+            fail WireError.Malformed("{what} has {self.remaining()} trailing bytes")
+        }
+    }
+}
+
+pub struct WireWriter {
+    pub buf: List<u8>
+}
+
+impl WireWriter {
+    pub fn new(cap: usize) -> WireWriter {
+        var b = List<u8>()
+        b.reserve(cap)
+        return WireWriter { buf: b }
+    }
+
+    pub fn write_u8(mut self, v: u8) {
+        self.buf.push(v)
+    }
+
+    pub fn write_i8(mut self, v: i8) {
+        self.buf.push(u8.wrap(v))
+    }
+
+    pub fn write_bool(mut self, v: bool) {
+        self.buf.push(if v { 1u8 } else { 0u8 })
+    }
+
+    pub fn write_i16(mut self, v: i16) {
+        let u = u32(u16.wrap(v))
+        self.buf.push(u8.wrap(u >> 8u32))
+        self.buf.push(u8.wrap(u & 0xFFu32))
+    }
+
+    pub fn write_i32(mut self, v: i32) {
+        let u = u32.wrap(v)
+        self.buf.push(u8.wrap(u >> 24u32))
+        self.buf.push(u8.wrap((u >> 16u32) & 0xFFu32))
+        self.buf.push(u8.wrap((u >> 8u32) & 0xFFu32))
+        self.buf.push(u8.wrap(u & 0xFFu32))
+    }
+
+    pub fn write_i64(mut self, v: i64) {
+        let u = u64.wrap(v)
+        self.buf.push(u8.wrap(u >> 56u64))
+        self.buf.push(u8.wrap((u >> 48u64) & 0xFFu64))
+        self.buf.push(u8.wrap((u >> 40u64) & 0xFFu64))
+        self.buf.push(u8.wrap((u >> 32u64) & 0xFFu64))
+        self.buf.push(u8.wrap((u >> 24u64) & 0xFFu64))
+        self.buf.push(u8.wrap((u >> 16u64) & 0xFFu64))
+        self.buf.push(u8.wrap((u >> 8u64) & 0xFFu64))
+        self.buf.push(u8.wrap(u & 0xFFu64))
+    }
+
+    pub fn write_varint(mut self, value: i32) {
+        var u = u32.wrap(value)
+        while (u & 0xFFFFFF80u32) != 0u32 {
+            self.buf.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            u = u >> 7u32
+        }
+        self.buf.push(u8.wrap(u))
+    }
+
+    pub fn write_zig_varlong(mut self, value: i64) {
+        let shifted = u64.wrap(value) << 1u64
+        let sign = u64.wrap(value >> 63)
+        var zig = shifted ^ sign
+        while (zig & 0xFFFFFFFFFFFFFF80u64) != 0u64 {
+            self.buf.push(u8.wrap((zig & 0x7Fu64) | 0x80u64))
+            zig = zig >> 7u64
+        }
+        self.buf.push(u8.wrap(zig))
+    }
+
+    pub fn write_bytes(mut self, src: List<u8>) {
+        self.buf.extend(src)
+    }
+
+    pub fn write_byte_array(mut self, src: List<u8>) {
+        self.write_varint(i32.wrap(src.len()))
+        self.buf.extend(src)
+    }
+
+    pub fn write_utf(mut self, text: String) {
+        let raw = text.to_bytes()
+        self.write_varint(i32.wrap(raw.len()))
+        self.buf.extend(raw)
+    }
+
+    pub fn into_bytes(self) -> List<u8> {
+        return self.buf.copy()
+    }
+}

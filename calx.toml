@@ -1,0 +1,8 @@
+[package]
+name = "lss"
+version = "0.1.0"
+description = "LOD Server Support (Voxy / LSS protocol v20) plugin for Calcite"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = "../calcite-main/plugins/sdk" }

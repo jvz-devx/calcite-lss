@@ -1,0 +1,171 @@
+/// Adversarial & boundary tests for `calcite-lss` wire decoders and NBT transcoder.
+/// Verifies hostile-input containment (no panics, no OOM on crafted counts, strict rejection).
+module tests.adversarial_test
+
+import std.nbt.{Tag, encode_named}
+import src.identity.{validate_identity}
+import src.protocol.{
+    CAPABILITY_VOXEL_COLUMNS,
+    COLUMN_CODEC_RAW,
+    COLUMN_SOURCE_STORE,
+    RegionSummary,
+    decode_batch_chunk_request,
+    decode_client_info,
+    decode_far_player_prefs,
+    decode_handshake,
+    decode_region_summary,
+    decode_region_summary_request,
+    encode_col_stamps,
+    encode_region_summary,
+    encode_voxel_column_framed,
+}
+import src.v20_codec.{
+    empty_v20_column_bytes,
+    parse_v20_column,
+    prepare_for_client,
+    transcode_chunk_nbt_to_v20,
+}
+import src.wire_bytes.{WireWriter}
+
+fn assert_true(cond: bool, msg: str) {
+    if not cond {
+        panic("ADVERSARIAL ASSERT FAILED: {msg}")
+    }
+}
+
+fn test_hostile_varints_and_counts() {
+    // 6-byte overflowing VarInt in handshake
+    let bad_varint: List<u8> = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    assert_true(match decode_handshake(bad_varint.copy()) { err(_) => true, ok(_) => false }, "6-byte varint rejected")
+    assert_true(match decode_client_info(bad_varint.copy()) { err(_) => true, ok(_) => false }, "client_info 6-byte varint rejected")
+    assert_true(match decode_handshake([]) { err(_) => true, ok(_) => false }, "empty handshake rejected")
+
+    // Batch chunk request claiming 1025 positions (> MAX_BATCH_CHUNK_REQUESTS)
+    var w = WireWriter.new(16)
+    w.write_varint(1025)
+    assert_true(match decode_batch_chunk_request(w.into_bytes()) { err(_) => true, ok(_) => false }, "over-cap batch req rejected")
+
+    // Batch chunk request claiming 500 positions but only 16 bytes follow (hostile allocation test)
+    var w2 = WireWriter.new(32)
+    w2.write_varint(500)
+    w2.write_i64(0i64)
+    w2.write_i64(0i64)
+    assert_true(match decode_batch_chunk_request(w2.into_bytes()) { err(_) => true, ok(_) => false }, "truncated batch req rejected")
+
+    // Far player prefs with trailing garbage
+    var w3 = WireWriter.new(16)
+    w3.write_bool(true)
+    w3.write_varint(1000)
+    w3.write_varint(128)
+    w3.write_bool(true)
+    w3.write_varint(1000)
+    w3.write_u8(0xFFu8)
+    assert_true(match decode_far_player_prefs(w3.into_bytes()) { err(_) => true, ok(_) => false }, "trailing prefs byte rejected")
+}
+
+fn test_hostile_v20_columns() {
+    // Valid empty clear column [0, 0]
+    let ok(empty_col) = parse_v20_column(empty_v20_column_bytes()) else panic("empty v20 must parse")
+    assert_true(empty_col.dictionary.is_empty() and empty_col.sections.is_empty(), "empty v20 invariant")
+
+    // Violate clear-column invariant: dictCount=1, sectionCount=0
+    var w = WireWriter.new(32)
+    w.write_varint(1)
+    w.write_utf(String("minecraft:stone"))
+    w.write_varint(0)
+    assert_true(match parse_v20_column(w.into_bytes()) { err(_) => true, ok(_) => false }, "clear-column invariant enforced")
+
+    // Hostile huge dictCount with tiny buffer (must reject before allocating!)
+    var w2 = WireWriter.new(16)
+    w2.write_varint(10000000)
+    assert_true(match parse_v20_column(w2.into_bytes()) { err(_) => true, ok(_) => false }, "huge dictCount rejected")
+
+    // Illegal block bit-width 2 (below v20 floor 4)
+    var w3 = WireWriter.new(64)
+    w3.write_varint(1)
+    w3.write_utf(String("minecraft:stone"))
+    w3.write_varint(1)
+    w3.write_i8(0i8)
+    w3.write_i16(1i16)
+    w3.write_i16(0i16)
+    w3.write_u8(2u8) // illegal block width 2!
+    assert_true(match parse_v20_column(w3.into_bytes()) { err(_) => true, ok(_) => false }, "block width 2 rejected")
+
+    // Unknown codec byte on decompress
+    assert_true(match prepare_for_client(99u8, [1u8, 2u8], true) { err(_) => true, ok(_) => false }, "unknown codec rejected")
+
+    // Over-cap dimension string
+    var big_dim = String()
+    for _ in 0..300 { big_dim.push_str("a") }
+    assert_true(match encode_voxel_column_framed(0, 0, big_dim, 1i64, COLUMN_SOURCE_STORE, COLUMN_CODEC_RAW, [0u8, 0u8]) { err(_) => true, ok(_) => false }, "over-cap dimension rejected")
+}
+
+fn test_hostile_region_summary_and_stamps() {
+    // Radius > 65 rejected
+    var w = WireWriter.new(32)
+    w.write_u8(1u8)
+    w.write_utf(String("minecraft:overworld"))
+    w.write_zig_varlong(0i64)
+    w.write_zig_varlong(0i64)
+    w.write_varint(66)
+    assert_true(match decode_region_summary_request(w.into_bytes()) { err(_) => true, ok(_) => false }, "radius 66 rejected")
+
+    // Center outside ±2_000_000 rejected
+    var w2 = WireWriter.new(32)
+    w2.write_u8(1u8)
+    w2.write_utf(String("minecraft:overworld"))
+    w2.write_zig_varlong(2000001i64)
+    w2.write_zig_varlong(0i64)
+    w2.write_varint(1)
+    assert_true(match decode_region_summary_request(w2.into_bytes()) { err(_) => true, ok(_) => false }, "center > 2M rejected")
+
+    // Wrong version rejected
+    assert_true(match decode_region_summary([2u8, 0u8]) { err(_) => true, ok(_) => false }, "summary wrong version rejected")
+
+    // Wrong stamp array length rejected
+    assert_true(match encode_region_summary(RegionSummary {
+        dimension: String("minecraft:overworld"),
+        center_tile_x: 0,
+        center_tile_z: 0,
+        tile_radius: 1,
+        stamp_seconds: [0i64, 0i64],
+    }) { err(_) => true, ok(_) => false }, "mismatched stamp len rejected")
+
+    // Zero/negative stamp rejected in col_stamps
+    assert_true(match encode_col_stamps(String("minecraft:overworld"), [0i64], [0i64]) { err(_) => true, ok(_) => false }, "zero col_stamp rejected")
+    assert_true(match encode_col_stamps(String("minecraft:overworld"), [], []) { err(_) => true, ok(_) => false }, "empty col_stamps rejected")
+}
+
+fn test_non_full_and_all_air_chunks() {
+    // Chunk with status = minecraft:structure_starts must return none (not full)
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("status"), Tag.String(String("minecraft:structure_starts")))
+    root.insert(String("sections"), Tag.List([]))
+    var bytes = List<u8>()
+    encode_named(String(""), Tag.Compound(root), mut bytes)
+    let ok(res) = transcode_chunk_nbt_to_v20(bytes, -4, 19) else panic("non-full should return ok(none)")
+    assert_true(res == none, "non-full chunk returns none")
+
+    // Full chunk with empty sections -> clear column [0, 0]
+    var root2 = LinkedMap<String, Tag>()
+    root2.insert(String("status"), Tag.String(String("minecraft:full")))
+    root2.insert(String("sections"), Tag.List([]))
+    var bytes2 = List<u8>()
+    encode_named(String(""), Tag.Compound(root2), mut bytes2)
+    let ok(some(v20)) = transcode_chunk_nbt_to_v20(bytes2, -4, 19) else panic("empty full chunk")
+    assert_true(v20 == [0u8, 0u8], "empty full chunk -> [0, 0] clear frame")
+
+    // Identity charset checks
+    assert_true(match validate_identity(String("minecraft:Stone")) { err(_) => true, ok => false }, "uppercase rejected")
+    assert_true(match validate_identity(String("stone")) { err(_) => true, ok => false }, "missing namespace rejected")
+    assert_true(match validate_identity(String("minecraft:stone[a=1,a=2]")) { err(_) => true, ok => false }, "duplicate prop rejected")
+    _ = CAPABILITY_VOXEL_COLUMNS
+}
+
+fn main() {
+    test_hostile_varints_and_counts()
+    test_hostile_v20_columns()
+    test_hostile_region_summary_and_stamps()
+    test_non_full_and_all_air_chunks()
+    println("calcite-lss adversarial_test: ALL PASSED")
+}

@@ -1,0 +1,670 @@
+/// LSS Protocol v20 constants, handshake gate, and C2S/S2C wire codecs.
+///
+/// Bit-identical to `VoX/lod-server-support` protocol v20:
+/// - `LSSConstants`
+/// - `HandshakeGate`
+/// - `PaperPayloadHandler` / Fabric `SessionConfigS2CPayload`, `VoxelColumnS2CPayload`,
+///   `BatchChunkRequestC2SPayload`, `BatchResponseS2CPayload`, `DirtyColumnsS2CPayload`,
+///   `HandshakeC2SPayload`, `ClientInfoC2SPayload`
+/// - `RegionSummaryWire`
+/// - `ColumnStampsWire`
+/// - `FarPlayerWire`
+module src.protocol
+
+import std.zstd
+import src.wire_bytes.{WireError, WireReader, WireWriter}
+
+// ---- Protocol & version constants -------------------------------------------
+
+pub const PROTOCOL_VERSION: i32 = 20
+/// Minecraft 26.4.1 data version (matches Calcite `protocol.ids.DATA_VERSION`).
+pub const SERVER_DATA_VERSION: i32 = 5141
+
+// Channel identifiers (registered in PROTOCOL_STATE_PLAY)
+pub const CHANNEL_HANDSHAKE: str = "lss:handshake_c2s"
+pub const CHANNEL_CLIENT_INFO: str = "lss:client_info"
+pub const CHANNEL_CHUNK_REQUEST: str = "lss:batch_chunk_req"
+pub const CHANNEL_SESSION_CONFIG: str = "lss:session_config"
+pub const CHANNEL_DIRTY_COLUMNS: str = "lss:dirty_columns"
+pub const CHANNEL_VOXEL_COLUMN: str = "lss:voxel_column"
+pub const CHANNEL_BATCH_RESPONSE: str = "lss:batch_response"
+pub const CHANNEL_FAR_PLAYER_PREFS: str = "lss:far_player_prefs"
+pub const CHANNEL_FAR_PLAYER_ROSTER: str = "lss:far_player_roster"
+pub const CHANNEL_FAR_PLAYER_UPDATES: str = "lss:far_player_updates"
+pub const CHANNEL_REGION_SUMMARY_REQ: str = "lss:region_summary_req"
+pub const CHANNEL_REGION_SUMMARY: str = "lss:region_summary"
+pub const CHANNEL_COL_STAMPS: str = "lss:col_stamps"
+
+// Capabilities bitmask (C2S handshake)
+pub const CAPABILITY_VOXEL_COLUMNS: i32 = 1
+pub const CAPABILITY_ZSTD_COLUMNS: i32 = 2
+pub const CAPABILITY_FAR_PLAYERS: i32 = 4
+pub const CAPABILITY_MAP_POLICY: i32 = 8
+
+// Session flags (v20 SessionConfig trailing VarInt when CAPABILITY_MAP_POLICY is set)
+pub const SESSION_FLAG_DENY_MAP_INGESTION: i32 = 1
+pub const SESSION_FLAG_OFF_SERVER: i32 = 2
+pub const SESSION_FLAG_OFF_WORLD: i32 = 4
+pub const SESSION_FLAG_OFF_PERMISSION: i32 = 8
+pub const SESSION_FLAG_OFF_REASONS: i32 = 14
+pub const SESSION_FLAGS_ABSENT: i32 = -1
+
+// VoxelColumn serve-source tags
+pub const COLUMN_SOURCE_IN_MEMORY: u8 = 0u8
+pub const COLUMN_SOURCE_DISK: u8 = 1u8
+pub const COLUMN_SOURCE_GENERATION: u8 = 2u8
+pub const COLUMN_SOURCE_STORE: u8 = 3u8
+
+// VoxelColumn codec tags
+pub const COLUMN_CODEC_RAW: u8 = 0u8
+pub const COLUMN_CODEC_ZSTD: u8 = 1u8
+pub const COLUMN_COMPRESS_MIN_BYTES: usize = 512
+
+// Batch response tags
+pub const RESPONSE_UP_TO_DATE: u8 = 1u8
+pub const RESPONSE_NOT_GENERATED: u8 = 2u8
+
+// Wire limits
+pub const MAX_BATCH_CHUNK_REQUESTS: usize = 1024
+pub const MAX_BATCH_RESPONSES: usize = 4096
+pub const MAX_DIRTY_COLUMN_POSITIONS: usize = 10240
+pub const MAX_DIMENSION_STRING_LENGTH: usize = 256
+pub const MAX_SECTIONS_SIZE: usize = 2097152
+/// Calcite `custom_payload_send` enforces a 1 MiB payload cap (1_048_576 bytes).
+pub const MAX_CALCITE_PAYLOAD_BYTES: usize = 1048576
+pub const MAX_SEND_SECTIONS_SIZE: usize = 1040000
+
+// RegionSummaryWire & ColumnStampsWire limits
+pub const REGION_SUMMARY_VERSION: u8 = 1u8
+pub const MAX_SUMMARY_TILE_RADIUS: i32 = 65
+pub const MAX_SUMMARY_TILE_ABS: i32 = 2000000
+pub const STAMP_NO_REGION: i64 = 0i64
+pub const STAMP_NEVER_CLEAN: i64 = 9223372036854775807i64
+const WIRE_NEVER_CLEAN: i64 = -1i64
+
+pub const COL_STAMPS_VERSION: u8 = 1u8
+pub const MAX_STAMP_ENTRIES: usize = 1024
+pub const FUTURE_SKEW_ALLOWANCE_SECONDS: i64 = 3600i64
+
+// FarPlayerWire limits & constants
+pub const MAX_ROSTER_ENTRIES: usize = 1024
+pub const MAX_UPDATE_ENTRIES: usize = 1024
+pub const MAX_FAR_DICT_ENTRIES: usize = 512
+pub const MAX_IDENTITY_UTF_BYTES: usize = 256
+pub const MAX_NAME_UTF_BYTES: usize = 64
+pub const EQUIPMENT_SLOTS: usize = 6
+pub const PRESENCE_EQUIPMENT: u8 = 1u8
+pub const PRESENCE_VEHICLE: u8 = 2u8
+pub const POSE_SNEAK: u8 = 1u8
+pub const POSE_GLIDE: u8 = 2u8
+pub const POSE_SWIM: u8 = 4u8
+pub const POS_SCALE: f64 = 16.0
+pub const VEL_SCALE: f64 = 256.0
+pub const MAX_VEL_BPS: f64 = 64.0
+
+// ---- HandshakeGate ----------------------------------------------------------
+
+pub enum HandshakeOutcome {
+    VersionMismatch,
+    NoConsumer,
+    Disabled,
+    MapPolicyRefused,
+    Register,
+}
+
+pub struct HandshakeDecision {
+    pub outcome: HandshakeOutcome
+    pub effective_enabled: bool
+}
+
+impl HandshakeDecision {
+    pub fn send_session_config(self) -> bool {
+        return match self.outcome {
+            HandshakeOutcome.VersionMismatch => false,
+            _ => true,
+        }
+    }
+
+    pub fn register_player(self) -> bool {
+        return match self.outcome {
+            HandshakeOutcome.Register => true,
+            _ => false,
+        }
+    }
+}
+
+/// Evaluates a C2S handshake against protocol v20 (matches `HandshakeGate.evaluate`).
+pub fn evaluate_handshake(
+    client_protocol: i32,
+    client_caps: i32,
+    config_enabled: bool,
+    service_present: bool,
+    map_policy_armed: bool,
+) -> HandshakeDecision {
+    if client_protocol != PROTOCOL_VERSION {
+        return HandshakeDecision {
+            outcome: HandshakeOutcome.VersionMismatch,
+            effective_enabled: false,
+        }
+    }
+    let effective = config_enabled and service_present
+    if (client_caps & CAPABILITY_VOXEL_COLUMNS) == 0 {
+        return HandshakeDecision {
+            outcome: HandshakeOutcome.NoConsumer,
+            effective_enabled: effective,
+        }
+    }
+    if not effective {
+        return HandshakeDecision {
+            outcome: HandshakeOutcome.Disabled,
+            effective_enabled: false,
+        }
+    }
+    if map_policy_armed and ((client_caps & CAPABILITY_MAP_POLICY) == 0) {
+        return HandshakeDecision {
+            outcome: HandshakeOutcome.MapPolicyRefused,
+            effective_enabled: false,
+        }
+    }
+    return HandshakeDecision {
+        outcome: HandshakeOutcome.Register,
+        effective_enabled: true,
+    }
+}
+
+// ---- Handshake & ClientInfo C2S ---------------------------------------------
+
+pub struct HandshakeC2S {
+    pub protocol_version: i32
+    pub capabilities: i32
+}
+
+pub fn encode_handshake(protocol_version: i32, capabilities: i32) -> List<u8> {
+    var w = WireWriter.new(10)
+    w.write_varint(protocol_version)
+    w.write_varint(capabilities)
+    return w.into_bytes()
+}
+
+pub fn decode_handshake(data: List<u8>) -> HandshakeC2S ! WireError {
+    if data.is_empty() {
+        fail WireError.Malformed(String("empty handshake payload"))
+    }
+    var r = WireReader.new(data)
+    let version = try r.read_varint()
+    let caps = if r.remaining() > 0 { try r.read_varint() } else { 0 }
+    return HandshakeC2S { protocol_version: version, capabilities: caps }
+}
+
+/// Decodes `lss:client_info`: one VarInt MC data version, trailing bytes tolerated.
+pub fn decode_client_info(data: List<u8>) -> i32 ! WireError {
+    if data.is_empty() {
+        fail WireError.Malformed(String("empty client_info payload"))
+    }
+    var r = WireReader.new(data)
+    return try r.read_varint()
+}
+
+// ---- SessionConfig S2C ------------------------------------------------------
+
+pub fn session_flags_for(session_caps: i32, deny_map_ingestion: bool) -> i32 {
+    if (session_caps & CAPABILITY_MAP_POLICY) == 0 {
+        return SESSION_FLAGS_ABSENT
+    }
+    return if deny_map_ingestion { SESSION_FLAG_DENY_MAP_INGESTION } else { 0 }
+}
+
+/// Encodes `lss:session_config` for protocol v20.
+///
+/// Mirrors `PaperPayloadHandler.encodeSessionConfig` byte-for-byte:
+/// - `VarInt(protocol_version)`
+/// - `bool(enabled)`
+/// - `VarInt(lod_distance_chunks)`
+/// - `bool(generation_enabled)`
+/// - `VarInt(server_data_version)` (when `protocol_version == 20`)
+/// - `VarInt(flags)` (ONLY when `protocol_version == 20` AND `CAPABILITY_MAP_POLICY` set!)
+pub fn encode_session_config(
+    protocol_version: i32,
+    enabled: bool,
+    off_reason: i32,
+    lod_distance_chunks: i32,
+    generation_enabled: bool,
+    session_caps: i32,
+    deny_map_ingestion: bool,
+    server_data_version: i32,
+) -> List<u8> {
+    let base = session_flags_for(session_caps, deny_map_ingestion)
+    let flags = if base >= 0 and not enabled {
+        base | (off_reason & SESSION_FLAG_OFF_REASONS)
+    } else {
+        base
+    }
+    var w = WireWriter.new(24)
+    w.write_varint(protocol_version)
+    w.write_bool(enabled)
+    w.write_varint(lod_distance_chunks)
+    w.write_bool(generation_enabled)
+    if protocol_version == PROTOCOL_VERSION {
+        w.write_varint(server_data_version)
+        if flags >= 0 {
+            w.write_varint(flags)
+        }
+    }
+    return w.into_bytes()
+}
+
+// ---- BatchChunkRequest C2S --------------------------------------------------
+
+pub struct BatchChunkRequestC2S {
+    pub packed_positions: List<i64>
+    pub client_timestamps: List<i64>
+}
+
+pub fn decode_batch_chunk_request(data: List<u8>) -> BatchChunkRequestC2S ! WireError {
+    if data.is_empty() {
+        fail WireError.Malformed(String("empty batch chunk request"))
+    }
+    var r = WireReader.new(data)
+    let count = try r.read_varint_count("batch chunk request count")
+    if usize.wrap(count) > MAX_BATCH_CHUNK_REQUESTS {
+        fail WireError.Malformed("batch chunk request count {count} exceeds {MAX_BATCH_CHUNK_REQUESTS}")
+    }
+    let need_bytes = usize.wrap(count) * 16
+    if r.remaining() < need_bytes {
+        fail WireError.Malformed("truncated batch chunk request: need {need_bytes}, have {r.remaining()}")
+    }
+    var positions = List<i64>()
+    var timestamps = List<i64>()
+    positions.reserve(usize.wrap(count))
+    timestamps.reserve(usize.wrap(count))
+    for _ in 0..usize.wrap(count) {
+        positions.push(try r.read_i64())
+        timestamps.push(try r.read_i64())
+    }
+    return BatchChunkRequestC2S {
+        packed_positions: positions,
+        client_timestamps: timestamps,
+    }
+}
+
+pub fn encode_batch_chunk_request(packed_positions: List<i64>, client_timestamps: List<i64>) -> List<u8> {
+    let n = packed_positions.len().min(client_timestamps.len())
+    var w = WireWriter.new(n * 16 + 5)
+    w.write_varint(i32.wrap(n))
+    for i in 0..n {
+        w.write_i64(packed_positions[i])
+        w.write_i64(client_timestamps[i])
+    }
+    return w.into_bytes()
+}
+
+// ---- BatchResponse S2C ------------------------------------------------------
+
+pub fn encode_batch_response(response_types: List<u8>, packed_positions: List<i64>) -> List<u8> {
+    let n = response_types.len().min(packed_positions.len()).min(MAX_BATCH_RESPONSES)
+    var w = WireWriter.new(n * 9 + 5)
+    w.write_varint(i32.wrap(n))
+    for i in 0..n {
+        w.write_u8(response_types[i])
+        w.write_i64(packed_positions[i])
+    }
+    return w.into_bytes()
+}
+
+// ---- VoxelColumn S2C --------------------------------------------------------
+
+/// Encodes `lss:voxel_column` with an already-prepared `(codec, section_bytes)` payload.
+pub fn encode_voxel_column_framed(
+    chunk_x: i32,
+    chunk_z: i32,
+    dimension: String,
+    column_timestamp: i64,
+    source: u8,
+    codec: u8,
+    section_bytes: List<u8>,
+) -> List<u8> ! WireError {
+    if dimension.to_bytes().len() > MAX_DIMENSION_STRING_LENGTH {
+        fail WireError.Malformed(String("dimension string exceeds 256 bytes"))
+    }
+    if section_bytes.len() > MAX_SEND_SECTIONS_SIZE {
+        fail WireError.Malformed("section bytes {section_bytes.len()} exceeds {MAX_SEND_SECTIONS_SIZE}")
+    }
+    var w = WireWriter.new(section_bytes.len() + 64)
+    w.write_i32(chunk_x)
+    w.write_i32(chunk_z)
+    w.write_utf(dimension)
+    w.write_i64(column_timestamp)
+    w.write_u8(source)
+    w.write_u8(codec)
+    w.write_byte_array(section_bytes)
+    return w.into_bytes()
+}
+
+/// Encodes `lss:voxel_column` from raw v20 section bytes, applying zstd-1 when
+/// `allow_zstd` is true, `raw.len() >= 512`, and the compressed frame is strictly smaller.
+pub fn encode_voxel_column(
+    chunk_x: i32,
+    chunk_z: i32,
+    dimension: String,
+    column_timestamp: i64,
+    source: u8,
+    allow_zstd: bool,
+    raw_section_bytes: List<u8>,
+) -> List<u8> ! WireError {
+    if allow_zstd and raw_section_bytes.len() >= COLUMN_COMPRESS_MIN_BYTES {
+        let comp = zstd.compress(raw_section_bytes.copy(), 1)
+        if comp.len() < raw_section_bytes.len() {
+            return try encode_voxel_column_framed(
+                chunk_x, chunk_z, dimension, column_timestamp, source, COLUMN_CODEC_ZSTD, comp
+            )
+        }
+    }
+    return try encode_voxel_column_framed(
+        chunk_x, chunk_z, dimension, column_timestamp, source, COLUMN_CODEC_RAW, raw_section_bytes
+    )
+}
+
+// ---- DirtyColumns S2C -------------------------------------------------------
+
+pub fn encode_dirty_columns(dirty_positions: List<i64>) -> List<u8> {
+    let n = dirty_positions.len().min(MAX_DIRTY_COLUMN_POSITIONS)
+    var w = WireWriter.new(n * 8 + 5)
+    w.write_varint(i32.wrap(n))
+    for i in 0..n {
+        w.write_i64(dirty_positions[i])
+    }
+    return w.into_bytes()
+}
+
+// ---- RegionSummaryWire (lss:region_summary_req / lss:region_summary) --------
+
+pub struct RegionSummaryRequest {
+    pub dimension: String
+    pub center_tile_x: i32
+    pub center_tile_z: i32
+    pub tile_radius: i32
+}
+
+pub struct RegionSummary {
+    pub dimension: String
+    pub center_tile_x: i32
+    pub center_tile_z: i32
+    pub tile_radius: i32
+    pub stamp_seconds: List<i64>
+}
+
+fn check_summary_bounds(dim: String, cx: i32, cz: i32, radius: i32) ! WireError {
+    if dim.to_bytes().len() > MAX_DIMENSION_STRING_LENGTH {
+        fail WireError.Malformed(String("summary dimension exceeds 256 bytes"))
+    }
+    if cx < -MAX_SUMMARY_TILE_ABS or cx > MAX_SUMMARY_TILE_ABS {
+        fail WireError.Malformed("center_tile_x out of bounds: {cx}")
+    }
+    if cz < -MAX_SUMMARY_TILE_ABS or cz > MAX_SUMMARY_TILE_ABS {
+        fail WireError.Malformed("center_tile_z out of bounds: {cz}")
+    }
+    if radius < 0 or radius > MAX_SUMMARY_TILE_RADIUS {
+        fail WireError.Malformed("tile_radius out of bounds: {radius}")
+    }
+}
+
+pub fn decode_region_summary_request(data: List<u8>) -> RegionSummaryRequest ! WireError {
+    var r = WireReader.new(data)
+    let v = try r.read_u8()
+    if v != REGION_SUMMARY_VERSION {
+        fail WireError.Malformed("summary request version {v} != {REGION_SUMMARY_VERSION}")
+    }
+    let dim = try r.read_utf(MAX_DIMENSION_STRING_LENGTH)
+    let cx_l = try r.read_zig_varlong()
+    let cz_l = try r.read_zig_varlong()
+    if cx_l < -2147483648i64 or cx_l > 2147483647i64 or cz_l < -2147483648i64 or cz_l > 2147483647i64 {
+        fail WireError.Malformed(String("summary tile center outside i32 range"))
+    }
+    let cx = i32.wrap(cx_l)
+    let cz = i32.wrap(cz_l)
+    let radius = try r.read_varint()
+    try check_summary_bounds(dim.copy(), cx, cz, radius)
+    try r.require_drained("summary request")
+    return RegionSummaryRequest {
+        dimension: dim,
+        center_tile_x: cx,
+        center_tile_z: cz,
+        tile_radius: radius,
+    }
+}
+
+pub fn encode_region_summary_request(req: RegionSummaryRequest) -> List<u8> ! WireError {
+    try check_summary_bounds(req.dimension.copy(), req.center_tile_x, req.center_tile_z, req.tile_radius)
+    var w = WireWriter.new(32 + req.dimension.to_bytes().len())
+    w.write_u8(REGION_SUMMARY_VERSION)
+    w.write_utf(req.dimension)
+    w.write_zig_varlong(i64(req.center_tile_x))
+    w.write_zig_varlong(i64(req.center_tile_z))
+    w.write_varint(req.tile_radius)
+    return w.into_bytes()
+}
+
+pub fn encode_region_summary(s: RegionSummary) -> List<u8> ! WireError {
+    try check_summary_bounds(s.dimension.copy(), s.center_tile_x, s.center_tile_z, s.tile_radius)
+    let side = 2i64 * i64(s.tile_radius) + 1i64
+    let expected = usize.wrap(side * side)
+    if s.stamp_seconds.len() != expected {
+        fail WireError.Malformed("summary stamps length {s.stamp_seconds.len()} != {expected}")
+    }
+    var w = WireWriter.new(32 + expected * 2)
+    w.write_u8(REGION_SUMMARY_VERSION)
+    w.write_utf(s.dimension)
+    w.write_zig_varlong(i64(s.center_tile_x))
+    w.write_zig_varlong(i64(s.center_tile_z))
+    w.write_varint(s.tile_radius)
+    var prev = 0i64
+    for stamp in s.stamp_seconds {
+        let wire = if stamp == STAMP_NEVER_CLEAN { WIRE_NEVER_CLEAN } else { stamp }
+        if wire < WIRE_NEVER_CLEAN {
+            fail WireError.Malformed("summary stamp {stamp} below domain")
+        }
+        w.write_zig_varlong(wire - prev)
+        prev = wire
+    }
+    return w.into_bytes()
+}
+
+pub fn decode_region_summary(data: List<u8>) -> RegionSummary ! WireError {
+    var r = WireReader.new(data)
+    let v = try r.read_u8()
+    if v != REGION_SUMMARY_VERSION {
+        fail WireError.Malformed("summary version {v} != {REGION_SUMMARY_VERSION}")
+    }
+    let dim = try r.read_utf(MAX_DIMENSION_STRING_LENGTH)
+    let cx = i32.wrap(try r.read_zig_varlong())
+    let cz = i32.wrap(try r.read_zig_varlong())
+    let radius = try r.read_varint()
+    try check_summary_bounds(dim.copy(), cx, cz, radius)
+    let side = 2i64 * i64(radius) + 1i64
+    let tiles = usize.wrap(side * side)
+    if r.remaining() < tiles {
+        fail WireError.Malformed("truncated summary stamps")
+    }
+    var stamps = List<i64>()
+    stamps.reserve(tiles)
+    var prev = 0i64
+    for _ in 0..tiles {
+        let wire = prev + try r.read_zig_varlong()
+        if wire < WIRE_NEVER_CLEAN {
+            fail WireError.Malformed("summary stamp below domain")
+        }
+        prev = wire
+        stamps.push(if wire == WIRE_NEVER_CLEAN { STAMP_NEVER_CLEAN } else { wire })
+    }
+    try r.require_drained("summary")
+    return RegionSummary {
+        dimension: dim,
+        center_tile_x: cx,
+        center_tile_z: cz,
+        tile_radius: radius,
+        stamp_seconds: stamps,
+    }
+}
+
+// ---- ColumnStampsWire (lss:col_stamps) --------------------------------------
+
+pub fn encode_col_stamps(
+    dimension: String,
+    packed_positions: List<i64>,
+    stamp_seconds: List<i64>,
+) -> List<u8> ! WireError {
+    let n = packed_positions.len().min(stamp_seconds.len())
+    if n < 1 or n > MAX_STAMP_ENTRIES {
+        fail WireError.Malformed("col_stamps count {n} outside [1, {MAX_STAMP_ENTRIES}]")
+    }
+    if dimension.is_empty() or dimension.to_bytes().len() > MAX_DIMENSION_STRING_LENGTH {
+        fail WireError.Malformed(String("col_stamps invalid dimension"))
+    }
+    let base = stamp_seconds[0]
+    if base <= 0i64 {
+        fail WireError.Malformed("col_stamps base second {base} <= 0")
+    }
+    var w = WireWriter.new(16 + n * 10)
+    w.write_u8(COL_STAMPS_VERSION)
+    w.write_utf(dimension)
+    w.write_zig_varlong(base)
+    w.write_varint(i32.wrap(n))
+    for i in 0..n {
+        let s = stamp_seconds[i]
+        if s <= 0i64 {
+            fail WireError.Malformed("col_stamps second {s} <= 0")
+        }
+        w.write_i64(packed_positions[i])
+        w.write_zig_varlong(s - base)
+    }
+    return w.into_bytes()
+}
+
+// ---- FarPlayerWire (lss:far_player_prefs / roster / updates) ----------------
+
+pub struct FarPlayerPrefs {
+    pub enabled: bool
+    pub max_distance_blocks: i32
+    pub min_distance_blocks: i32
+    pub share_self: bool
+    pub share_distance_blocks: i32
+}
+
+pub struct FarRosterEntry {
+    pub index: i32
+    pub uuid_msb: i64
+    pub uuid_lsb: i64
+    pub name: String
+}
+
+pub struct FarUpdateEntry {
+    pub roster_index: i32
+    pub quant_x: i32
+    pub quant_y: i32
+    pub quant_z: i32
+    pub yaw: i8
+    pub head_yaw: i8
+    pub pitch: i8
+    pub pose_flags: u8
+    pub vel_x: i16
+    pub vel_y: i16
+    pub vel_z: i16
+}
+
+pub fn quantize_pos(blocks: f64) -> i32 {
+    let scaled = blocks * POS_SCALE
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    return i32.wrap(i64.saturate(rounded))
+}
+
+pub fn quantize_angle(degrees: f32) -> i8 {
+    let scaled = f64(degrees) * (256.0 / 360.0)
+    return i8.wrap(i32.wrap(i64.saturate(scaled)))
+}
+
+pub fn quantize_vel(blocks_per_second: f64) -> i16 {
+    let clamped = blocks_per_second.max(-MAX_VEL_BPS).min(MAX_VEL_BPS)
+    let scaled = clamped * VEL_SCALE
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    return i16.wrap(i32.wrap(i64.saturate(rounded)).max(-32768).min(32767))
+}
+
+pub fn decode_far_player_prefs(data: List<u8>) -> FarPlayerPrefs ! WireError {
+    var r = WireReader.new(data)
+    let enabled = try r.read_bool()
+    let max_dist = try r.read_varint_count("maxDistance")
+    let min_dist = try r.read_varint_count("minDistance")
+    let share_self = try r.read_bool()
+    let share_dist = try r.read_varint_count("shareDistance")
+    try r.require_drained("far_player_prefs")
+    return FarPlayerPrefs {
+        enabled: enabled,
+        max_distance_blocks: max_dist,
+        min_distance_blocks: min_dist,
+        share_self: share_self,
+        share_distance_blocks: share_dist,
+    }
+}
+
+pub fn encode_far_player_prefs(p: FarPlayerPrefs) -> List<u8> {
+    var w = WireWriter.new(16)
+    w.write_bool(p.enabled)
+    w.write_varint(p.max_distance_blocks)
+    w.write_varint(p.min_distance_blocks)
+    w.write_bool(p.share_self)
+    w.write_varint(p.share_distance_blocks)
+    return w.into_bytes()
+}
+
+pub fn encode_far_player_roster(
+    epoch: i32,
+    full: bool,
+    added: List<FarRosterEntry>,
+    removed: List<i32>,
+) -> List<u8> {
+    var w = WireWriter.new(32 + added.len() * 32)
+    w.write_varint(epoch)
+    w.write_bool(full)
+    w.write_varint(i32.wrap(added.len()))
+    for e in added {
+        w.write_varint(e.index)
+        w.write_i64(e.uuid_msb)
+        w.write_i64(e.uuid_lsb)
+        w.write_utf(e.name)
+    }
+    w.write_varint(i32.wrap(removed.len()))
+    for idx in removed {
+        w.write_varint(idx)
+    }
+    return w.into_bytes()
+}
+
+pub fn encode_far_player_updates(
+    epoch: i32,
+    dimension: String,
+    cadence_ticks: i32,
+    entries: List<FarUpdateEntry>,
+) -> List<u8> {
+    var w = WireWriter.new(64 + entries.len() * 32)
+    w.write_varint(epoch)
+    w.write_utf(dimension)
+    w.write_varint(cadence_ticks)
+    // Empty equipment/vehicle dictionary for baseline position+pose+velocity updates
+    w.write_varint(0)
+    w.write_varint(i32.wrap(entries.len()))
+    for e in entries {
+        w.write_varint(e.roster_index)
+        w.write_u8(0u8) // presence = 0 (no equipment/vehicle delta in this frame)
+        w.write_i32(e.quant_x)
+        w.write_i32(e.quant_y)
+        w.write_i32(e.quant_z)
+        w.write_i8(e.yaw)
+        w.write_i8(e.head_yaw)
+        w.write_i8(e.pitch)
+        w.write_u8(e.pose_flags)
+        w.write_i16(e.vel_x)
+        w.write_i16(e.vel_y)
+        w.write_i16(e.vel_z)
+    }
+    return w.into_bytes()
+}

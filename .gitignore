@@ -1,0 +1,9 @@
+.calx-cache/
+build/
+dist/*.so
+dist/*.h
+dist/*.calcite
+dist/*.wasm
+*.o
+*.tmp
+.DS_Store

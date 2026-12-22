@@ -1,0 +1,196 @@
+/// LSS Protocol v20 canonical block-state & biome identity codec and per-column dictionary.
+///
+/// Exact match to `dev.vox.lss.common.wire.IdentityCodec` and `IdentityDictionary`:
+/// - Canonical form: `namespace:path` or `namespace:path[k1=v1,k2=v2]`
+/// - Properties sorted strictly ascending by property name, no spaces
+/// - Biomes are bare `namespace:path` identifiers
+/// - Per-column dictionary assigns dense indices in deterministic first-seen order
+module src.identity
+
+import src.wire_bytes.{WireError}
+
+fn is_namespace_byte(b: u8) -> bool {
+    return (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8 or b == 46u8 or b == 45u8
+}
+
+fn is_path_byte(b: u8) -> bool {
+    return is_namespace_byte(b) or b == 47u8
+}
+
+fn is_prop_name_byte(b: u8) -> bool {
+    return (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8
+}
+
+fn is_prop_value_byte(b: u8) -> bool {
+    return is_namespace_byte(b) or b == 43u8
+}
+
+fn check_range(bytes: List<u8>, from: usize, to: usize, kind: i32, identity: String) ! WireError {
+    if from >= to {
+        fail WireError.Malformed("empty segment in identity: {identity}")
+    }
+    var i = from
+    while i < to {
+        let b = bytes[i]
+        let valid = if kind == 0 {
+            is_namespace_byte(b)
+        } else if kind == 1 {
+            is_path_byte(b)
+        } else if kind == 2 {
+            is_prop_name_byte(b)
+        } else {
+            is_prop_value_byte(b)
+        }
+        if not valid {
+            fail WireError.Malformed("illegal character byte {b} in identity: {identity}")
+        }
+        i += 1
+    }
+}
+
+/// Validates that `identity` conforms strictly to LSS v20's canonical grammar.
+pub fn validate_identity(identity: String) ! WireError {
+    let bytes = identity.to_bytes()
+    if bytes.is_empty() {
+        fail WireError.Malformed(String("empty identity"))
+    }
+    var bracket: usize = bytes.len()
+    var i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 91u8 { // '['
+            bracket = i
+            break
+        }
+        i += 1
+    }
+    // Find single interior ':' in name [0..bracket)
+    var colon: usize = bracket
+    var colon_count: usize = 0
+    i = 0
+    while i < bracket {
+        if bytes[i] == 58u8 { // ':'
+            colon = i
+            colon_count += 1
+        }
+        i += 1
+    }
+    if colon_count != 1 or colon == 0 or colon + 1 >= bracket {
+        fail WireError.Malformed("identity name needs single interior ':': {identity}")
+    }
+    try check_range(bytes, 0, colon, 0, identity.copy())
+    try check_range(bytes, colon + 1, bracket, 1, identity.copy())
+
+    if bracket == bytes.len() {
+        return
+    }
+    if bytes[bytes.len() - 1] != 93u8 { // ']'
+        fail WireError.Malformed("unterminated property list: {identity}")
+    }
+    if bracket + 2 >= bytes.len() {
+        fail WireError.Malformed("empty property list must use bare form: {identity}")
+    }
+    var pos = bracket + 1
+    let end = bytes.len() - 1
+    var prev_key: String? = none
+    while pos <= end {
+        var comma = end
+        var k = pos
+        while k < end {
+            if bytes[k] == 44u8 { // ','
+                comma = k
+                break
+            }
+            k += 1
+        }
+        var eq = comma
+        var eq_count: usize = 0
+        k = pos
+        while k < comma {
+            if bytes[k] == 61u8 { // '='
+                eq = k
+                eq_count += 1
+            }
+            k += 1
+        }
+        if eq_count != 1 or eq == pos or eq + 1 >= comma {
+            fail WireError.Malformed("malformed property in identity: {identity}")
+        }
+        try check_range(bytes, pos, eq, 2, identity.copy())
+        try check_range(bytes, eq + 1, comma, 3, identity.copy())
+        let key_bytes = bytes[pos..eq].copy()
+        let key = String.from_utf8(key_bytes) else fail WireError.Malformed(String("invalid key UTF-8"))
+        if let prev = prev_key {
+            if prev >= key {
+                fail WireError.Malformed("property names not strictly ascending at '{key}' in: {identity}")
+            }
+        }
+        prev_key = some(key)
+        if comma == end {
+            break
+        }
+        pos = comma + 1
+    }
+}
+
+/// Ensures a resource location has a namespace (`minecraft:` if omitted).
+pub fn normalize_namespaced(name: String) -> String {
+    if name.contains(":") {
+        return name.copy()
+    }
+    return "minecraft:{name}"
+}
+
+/// Formats a block state into LSS v20's canonical identity string and validates it.
+pub fn canonical_block_state(name: String, props: SortedMap<String, String>) -> String ! WireError {
+    let full_name = normalize_namespaced(name)
+    var out = String()
+    if props.is_empty() {
+        out = full_name
+    } else {
+        out.push_str(full_name)
+        out.push_str("[")
+        var first = true
+        for (k, v) in props {
+            if not first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str(k)
+            out.push_str("=")
+            out.push_str(v)
+        }
+        out.push_str("]")
+    }
+    try validate_identity(out.copy())
+    return out
+}
+
+/// Per-column identity dictionary assigning dense indices in first-seen order.
+pub struct IdentityDictionary {
+    pub index_by_name: LinkedMap<String, i32>
+    pub entries: List<String>
+}
+
+impl IdentityDictionary {
+    pub fn new() -> IdentityDictionary {
+        return IdentityDictionary {
+            index_by_name: LinkedMap<String, i32>(),
+            entries: List<String>(),
+        }
+    }
+
+    pub fn index_of(mut self, identity: String) -> i32 ! WireError {
+        if let existing = self.index_by_name.find(identity.copy()) {
+            return existing
+        }
+        try validate_identity(identity.copy())
+        let idx = i32.wrap(self.entries.len())
+        self.index_by_name.insert(identity.copy(), idx)
+        self.entries.push(identity.copy())
+        return idx
+    }
+
+    pub fn len(self) -> usize {
+        return self.entries.len()
+    }
+}

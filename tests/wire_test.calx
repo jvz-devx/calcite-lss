@@ -1,0 +1,399 @@
+/// Unit & wire-parity tests for `calcite-lss` wire primitives, identity codec,
+/// protocol v20 frames, region summaries, column stamps, Far Players, and
+/// Anvil-NBT -> V20 section transcoding (both 64-cell and 4096-per-block biomes).
+module tests.wire_test
+
+import std.nbt.{Tag, encode_named}
+import std.zstd
+import src.identity.{IdentityDictionary, canonical_block_state, validate_identity}
+import src.protocol.{
+    CAPABILITY_MAP_POLICY,
+    CAPABILITY_VOXEL_COLUMNS,
+    CAPABILITY_ZSTD_COLUMNS,
+    COLUMN_CODEC_RAW,
+    COLUMN_CODEC_ZSTD,
+    COLUMN_SOURCE_STORE,
+    FarPlayerPrefs,
+    FarRosterEntry,
+    FarUpdateEntry,
+    PROTOCOL_VERSION,
+    RESPONSE_NOT_GENERATED,
+    RESPONSE_UP_TO_DATE,
+    RegionSummary,
+    RegionSummaryRequest,
+    SERVER_DATA_VERSION,
+    SESSION_FLAG_OFF_SERVER,
+    STAMP_NEVER_CLEAN,
+    STAMP_NO_REGION,
+    decode_batch_chunk_request,
+    decode_client_info,
+    decode_far_player_prefs,
+    decode_handshake,
+    decode_region_summary,
+    decode_region_summary_request,
+    encode_batch_chunk_request,
+    encode_batch_response,
+    encode_col_stamps,
+    encode_dirty_columns,
+    encode_far_player_prefs,
+    encode_far_player_roster,
+    encode_far_player_updates,
+    encode_handshake,
+    encode_region_summary,
+    encode_region_summary_request,
+    encode_session_config,
+    encode_voxel_column,
+    evaluate_handshake,
+    quantize_angle,
+    quantize_pos,
+    quantize_vel,
+}
+import src.v20_codec.{
+    compress_v20_for_store,
+    emit_v20_column,
+    pack_simple_bits,
+    parse_v20_column,
+    prepare_for_client,
+    transcode_chunk_nbt_to_v20,
+}
+import src.wire_bytes.{
+    WireReader,
+    WireWriter,
+    chebyshev_distance,
+    pack_position,
+    pack_region_of,
+    unpack_x,
+    unpack_z,
+}
+
+fn assert_true(cond: bool, msg: str) {
+    if not cond {
+        panic("ASSERT FAILED: {msg}")
+    }
+}
+
+fn test_positions() {
+    let p = pack_position(-17, 42)
+    assert_true(unpack_x(p) == -17, "unpack_x negative")
+    assert_true(unpack_z(p) == 42, "unpack_z positive")
+    let p2 = pack_position(1000, -99999)
+    assert_true(unpack_x(p2) == 1000, "unpack_x positive")
+    assert_true(unpack_z(p2) == -99999, "unpack_z negative")
+    let r = pack_region_of(pack_position(-1, -33))
+    assert_true(unpack_x(r) == -1 and unpack_z(r) == -2, "pack_region_of negative floor")
+    assert_true(chebyshev_distance(-10, 5, 2, -3) == 12, "chebyshev distance")
+}
+
+fn test_varint_and_zigzag() {
+    var w = WireWriter.new(64)
+    w.write_varint(0)
+    w.write_varint(20)
+    w.write_varint(5141)
+    w.write_varint(-1)
+    w.write_zig_varlong(0i64)
+    w.write_zig_varlong(-1i64)
+    w.write_zig_varlong(1i64)
+    w.write_zig_varlong(-2i64)
+    w.write_zig_varlong(1797930000i64)
+    let bytes = w.into_bytes()
+    var r = WireReader.new(bytes)
+    let ok(v0) = r.read_varint() else panic("varint 0")
+    let ok(v1) = r.read_varint() else panic("varint 20")
+    let ok(v2) = r.read_varint() else panic("varint 5141")
+    let ok(v3) = r.read_varint() else panic("varint -1")
+    let ok(z0) = r.read_zig_varlong() else panic("zig 0")
+    let ok(z1) = r.read_zig_varlong() else panic("zig -1")
+    let ok(z2) = r.read_zig_varlong() else panic("zig 1")
+    let ok(z3) = r.read_zig_varlong() else panic("zig -2")
+    let ok(z4) = r.read_zig_varlong() else panic("zig epoch")
+    assert_true(v0 == 0, "varint 0")
+    assert_true(v1 == 20, "varint 20")
+    assert_true(v2 == 5141, "varint 5141")
+    assert_true(v3 == -1, "varint -1")
+    assert_true(z0 == 0i64, "zig 0")
+    assert_true(z1 == -1i64, "zig -1")
+    assert_true(z2 == 1i64, "zig 1")
+    assert_true(z3 == -2i64, "zig -2")
+    assert_true(z4 == 1797930000i64, "zig epoch")
+    assert_true(r.remaining() == 0, "drained")
+}
+
+fn test_identity() {
+    var props = SortedMap<String, String>()
+    props.insert(String("waterlogged"), String("true"))
+    props.insert(String("facing"), String("north"))
+    props.insert(String("half"), String("bottom"))
+    let ok(s) = canonical_block_state(String("minecraft:oak_stairs"), props) else panic("canonical failed")
+    assert_true(s == "minecraft:oak_stairs[facing=north,half=bottom,waterlogged=true]", "sorted properties")
+
+    // Must reject unsorted properties
+    let unsorted_rejected = match validate_identity(String("minecraft:oak_stairs[half=bottom,facing=north]")) {
+        err(_) => true,
+        ok => false,
+    }
+    assert_true(unsorted_rejected, "reject unsorted")
+
+    // Must reject empty brackets
+    let empty_rejected = match validate_identity(String("minecraft:stone[]")) {
+        err(_) => true,
+        ok => false,
+    }
+    assert_true(empty_rejected, "reject empty []")
+
+    var dict = IdentityDictionary.new()
+    let ok(i0) = dict.index_of(String("minecraft:stone")) else panic("dict 0")
+    let ok(i1) = dict.index_of(String("minecraft:air")) else panic("dict 1")
+    let ok(i2) = dict.index_of(String("minecraft:stone")) else panic("dict 2")
+    assert_true(i0 == 0 and i1 == 1 and i2 == 0, "first-seen dict indices")
+}
+
+fn test_handshake_and_session_config() {
+    let raw = encode_handshake(PROTOCOL_VERSION, CAPABILITY_VOXEL_COLUMNS | CAPABILITY_ZSTD_COLUMNS | CAPABILITY_MAP_POLICY)
+    let ok(hs) = decode_handshake(raw) else panic("handshake decode")
+    assert_true(hs.protocol_version == 20 and hs.capabilities == 11, "handshake roundtrip")
+
+    let d1 = evaluate_handshake(20, 11, true, true, false)
+    assert_true(d1.register_player() and d1.send_session_config(), "register v20")
+
+    let d2 = evaluate_handshake(19, 1, true, true, false)
+    assert_true(not d2.send_session_config(), "silent version mismatch")
+
+    let d3 = evaluate_handshake(20, 1, true, true, true)
+    assert_true(d3.send_session_config() and not d3.register_player() and not d3.effective_enabled, "map policy refused")
+
+    // Exact SessionConfig bytes WITH CAPABILITY_MAP_POLICY:
+    // VarInt(20)=0x14, bool(true)=0x01, VarInt(512)=0x80 0x04, bool(true)=0x01, VarInt(5141)=0x95 0x28, VarInt(1)=0x01
+    let cfg = encode_session_config(20, true, 0, 512, true, CAPABILITY_VOXEL_COLUMNS | CAPABILITY_MAP_POLICY, true, SERVER_DATA_VERSION)
+    assert_true(cfg == [0x14u8, 0x01u8, 0x80u8, 0x04u8, 0x01u8, 0x95u8, 0x28u8, 0x01u8], "session_config bytes with map_policy")
+
+    // WITHOUT CAPABILITY_MAP_POLICY: no trailing flags byte!
+    let cfg_no_flags = encode_session_config(20, true, 0, 512, true, CAPABILITY_VOXEL_COLUMNS, false, SERVER_DATA_VERSION)
+    assert_true(cfg_no_flags == [0x14u8, 0x01u8, 0x80u8, 0x04u8, 0x01u8, 0x95u8, 0x28u8], "session_config bytes without map_policy")
+
+    // Disabled with off-reason
+    let cfg_off = encode_session_config(20, false, SESSION_FLAG_OFF_SERVER, 0, false, CAPABILITY_MAP_POLICY, false, SERVER_DATA_VERSION)
+    assert_true(cfg_off[cfg_off.len() - 1] == u8.wrap(SESSION_FLAG_OFF_SERVER), "off reason flag")
+
+    // client_info with trailing bytes tolerated
+    let ok(dv) = decode_client_info([0x95u8, 0x28u8, 0xFFu8]) else panic("client_info")
+    assert_true(dv == 5141, "client_info data version")
+}
+
+fn test_batch_and_summary_and_far_players() {
+    let req_bytes = encode_batch_chunk_request([pack_position(3, -4), pack_position(10, 20)], [0i64, 1700000000i64])
+    let ok(req) = decode_batch_chunk_request(req_bytes) else panic("batch req")
+    assert_true(req.packed_positions.len() == 2 and unpack_x(req.packed_positions[0]) == 3 and unpack_z(req.packed_positions[0]) == -4, "batch req pos")
+    assert_true(req.client_timestamps[1] == 1700000000i64, "batch req ts")
+
+    let resp = encode_batch_response([RESPONSE_UP_TO_DATE, RESPONSE_NOT_GENERATED], [pack_position(1, 2), pack_position(3, 4)])
+    assert_true(resp.len() == 1 + 2 * 9, "batch response len")
+
+    let dirty = encode_dirty_columns([pack_position(0, 0), pack_position(-5, 9)])
+    assert_true(dirty.len() == 1 + 2 * 8, "dirty columns len")
+
+    // Region summary roundtrip
+    let ok(sreq_bytes) = encode_region_summary_request(RegionSummaryRequest {
+        dimension: String("minecraft:overworld"),
+        center_tile_x: -2,
+        center_tile_z: 3,
+        tile_radius: 1,
+    }) else panic("encode sreq")
+    let ok(sreq) = decode_region_summary_request(sreq_bytes) else panic("decode sreq")
+    assert_true(sreq.dimension == "minecraft:overworld" and sreq.center_tile_x == -2 and sreq.center_tile_z == 3 and sreq.tile_radius == 1, "sreq roundtrip")
+
+    let ok(summary_bytes) = encode_region_summary(RegionSummary {
+        dimension: String("minecraft:overworld"),
+        center_tile_x: 0,
+        center_tile_z: 0,
+        tile_radius: 1,
+        stamp_seconds: [STAMP_NO_REGION, 1700000100i64, STAMP_NEVER_CLEAN, 0i64, 1700000105i64, 0i64, 0i64, 0i64, 1700000200i64],
+    }) else panic("encode summary")
+    let ok(summary) = decode_region_summary(summary_bytes) else panic("decode summary")
+    assert_true(summary.stamp_seconds[1] == 1700000100i64 and summary.stamp_seconds[2] == STAMP_NEVER_CLEAN and summary.stamp_seconds[8] == 1700000200i64, "summary stamps")
+
+    let ok(stamps) = encode_col_stamps(String("minecraft:overworld"), [pack_position(1, 2)], [1700000123i64]) else panic("col stamps")
+    assert_true(stamps[0] == 1u8, "col stamps version")
+
+    // Far player prefs + roster + updates
+    let prefs_bytes = encode_far_player_prefs(FarPlayerPrefs {
+        enabled: true,
+        max_distance_blocks: 2048,
+        min_distance_blocks: 128,
+        share_self: true,
+        share_distance_blocks: 1024,
+    })
+    let ok(prefs) = decode_far_player_prefs(prefs_bytes) else panic("prefs")
+    assert_true(prefs.enabled and prefs.max_distance_blocks == 2048 and prefs.min_distance_blocks == 128 and prefs.share_self and prefs.share_distance_blocks == 1024, "prefs roundtrip")
+
+    let roster = encode_far_player_roster(1, true, [FarRosterEntry { index: 0, uuid_msb: 123i64, uuid_lsb: 456i64, name: String("Steve") }], [])
+    assert_true(roster.len() > 20, "roster encoded")
+    let updates = encode_far_player_updates(1, String("minecraft:overworld"), 10, [FarUpdateEntry {
+        roster_index: 0,
+        quant_x: quantize_pos(100.5),
+        quant_y: quantize_pos(64.0),
+        quant_z: quantize_pos(-200.25),
+        yaw: quantize_angle(90.0f32),
+        head_yaw: quantize_angle(90.0f32),
+        pitch: quantize_angle(0.0f32),
+        pose_flags: 0u8,
+        vel_x: quantize_vel(4.5),
+        vel_y: quantize_vel(0.0),
+        vel_z: quantize_vel(-2.0),
+    }])
+    assert_true(updates.len() > 30, "updates encoded")
+}
+
+fn make_test_chunk_nbt(per_block_biomes: bool) -> List<u8> {
+    // Build a realistic 26.4 Anvil chunk with:
+    // - section Y=0: mixed stone + air + water (4-bit palette, 256 longs) + biomes (64 or 4096) + SkyLight
+    // - section Y=1: all-air, SkyLight present (kept by boundary-light band!)
+    // - section Y=3: all-air, SkyLight present (dropped because outside [0-1, 0+1]!)
+    var block_vals = List<i32>()
+    for i in 0..4096 {
+        if i < 2000 {
+            block_vals.push(0) // stone
+        } else if i < 2100 {
+            block_vals.push(1) // water
+        } else {
+            block_vals.push(2) // air
+        }
+    }
+    let ok(block_longs) = pack_simple_bits(block_vals, 4) else panic("pack blocks")
+
+    var p_stone = LinkedMap<String, Tag>()
+    p_stone.insert(String("Name"), Tag.String(String("minecraft:stone")))
+    var p_water_props = LinkedMap<String, Tag>()
+    p_water_props.insert(String("level"), Tag.String(String("0")))
+    var p_water = LinkedMap<String, Tag>()
+    p_water.insert(String("Name"), Tag.String(String("minecraft:water")))
+    p_water.insert(String("Properties"), Tag.Compound(p_water_props))
+    var p_air = LinkedMap<String, Tag>()
+    p_air.insert(String("Name"), Tag.String(String("minecraft:air")))
+
+    var bs = LinkedMap<String, Tag>()
+    bs.insert(String("palette"), Tag.List([Tag.Compound(p_stone), Tag.Compound(p_water), Tag.Compound(p_air)]))
+    bs.insert(String("data"), Tag.LongArray(block_longs))
+
+    // Biomes: plains & forest
+    var bio = LinkedMap<String, Tag>()
+    bio.insert(String("palette"), Tag.List([Tag.String(String("minecraft:plains")), Tag.String(String("minecraft:forest"))]))
+    if per_block_biomes {
+        var bvals = List<i32>()
+        for idx in 0..4096 {
+            let x = idx & 15
+            bvals.push(if x >= 8 { 1 } else { 0 })
+        }
+        let ok(blongs) = pack_simple_bits(bvals, 1) else panic("pack 4096 biomes")
+        bio.insert(String("data"), Tag.LongArray(blongs))
+    } else {
+        var bvals = List<i32>()
+        for cell in 0..64 {
+            let qx = cell & 3
+            bvals.push(if qx >= 2 { 1 } else { 0 })
+        }
+        let ok(blongs) = pack_simple_bits(bvals, 1) else panic("pack 64 biomes")
+        bio.insert(String("data"), Tag.LongArray(blongs))
+    }
+
+    var sky = List<i8>()
+    for _ in 0..2048 {
+        sky.push(-1i8) // 0xFF = full skylight 15
+    }
+
+    var sec0 = LinkedMap<String, Tag>()
+    sec0.insert(String("Y"), Tag.Byte(0i8))
+    sec0.insert(String("block_states"), Tag.Compound(bs))
+    sec0.insert(String("biomes"), Tag.Compound(bio))
+    sec0.insert(String("SkyLight"), Tag.ByteArray(sky.copy()))
+
+    var air_bs = LinkedMap<String, Tag>()
+    var p_air2 = LinkedMap<String, Tag>()
+    p_air2.insert(String("Name"), Tag.String(String("minecraft:air")))
+    air_bs.insert(String("palette"), Tag.List([Tag.Compound(p_air2)]))
+    var bio_plain = LinkedMap<String, Tag>()
+    bio_plain.insert(String("palette"), Tag.List([Tag.String(String("minecraft:plains"))]))
+
+    var sec1 = LinkedMap<String, Tag>()
+    sec1.insert(String("Y"), Tag.Byte(1i8))
+    sec1.insert(String("block_states"), Tag.Compound(air_bs.copy()))
+    sec1.insert(String("biomes"), Tag.Compound(bio_plain.copy()))
+    sec1.insert(String("SkyLight"), Tag.ByteArray(sky.copy()))
+
+    var sec3 = LinkedMap<String, Tag>()
+    sec3.insert(String("Y"), Tag.Byte(3i8))
+    sec3.insert(String("block_states"), Tag.Compound(air_bs))
+    sec3.insert(String("biomes"), Tag.Compound(bio_plain))
+    sec3.insert(String("SkyLight"), Tag.ByteArray(sky))
+
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("status"), Tag.String(String("minecraft:full")))
+    root.insert(String("xPos"), Tag.Int(0))
+    root.insert(String("zPos"), Tag.Int(0))
+    root.insert(String("sections"), Tag.List([Tag.Compound(sec0), Tag.Compound(sec1), Tag.Compound(sec3)]))
+
+    var out = List<u8>()
+    encode_named(String(""), Tag.Compound(root), mut out)
+    return out
+}
+
+fn test_v20_transcode_and_zstd() {
+    let nbt64 = make_test_chunk_nbt(false)
+    let nbt4096 = make_test_chunk_nbt(true)
+
+    let ok(some(v20_64)) = transcode_chunk_nbt_to_v20(nbt64, -4, 19) else panic("transcode 64 failed")
+    let ok(some(v20_4096)) = transcode_chunk_nbt_to_v20(nbt4096, -4, 19) else panic("transcode 4096 failed")
+
+    // 4096->64 reduction of a cell-aligned 4096 biome field MUST be byte-identical to the 64-cell input!
+    assert_true(v20_64 == v20_4096, "4096 per-block biome reduction matches 64-cell byte-for-byte")
+
+    // Parse back and check counts, sections, and roundtrip byte identity
+    let ok(parsed) = parse_v20_column(v20_64.copy()) else panic("parse v20 failed")
+    assert_true(parsed.sections.len() == 2, "boundary-light band keeps Y=0 and Y=1, drops Y=3")
+    assert_true(parsed.sections[0].section_y == 0, "sec0 Y=0")
+    assert_true(parsed.sections[0].non_empty_block_count == 2100, "sec0 non_empty == 2100")
+    assert_true(parsed.sections[0].fluid_count == 100, "sec0 fluid == 100")
+    assert_true(parsed.sections[1].section_y == 1 and parsed.sections[1].non_empty_block_count == 0, "sec1 boundary lit air")
+    assert_true(parsed.dictionary[0] == "minecraft:stone", "dict[0]=stone")
+    assert_true(parsed.dictionary[1] == "minecraft:water[level=0]", "dict[1]=water[level=0]")
+    assert_true(parsed.dictionary[2] == "minecraft:air", "dict[2]=air")
+    assert_true(parsed.dictionary[3] == "minecraft:plains", "dict[3]=plains")
+    assert_true(parsed.dictionary[4] == "minecraft:forest", "dict[4]=forest")
+
+    let ok(re_emitted) = emit_v20_column(parsed) else panic("re-emit failed")
+    assert_true(re_emitted == v20_64, "parse -> emit is byte-identical")
+
+    // Zstd framing + raw fallback
+    let (codec, payload) = compress_v20_for_store(v20_64.copy())
+    assert_true(codec == COLUMN_CODEC_ZSTD and payload.len() < v20_64.len(), "zstd compresses v20 column")
+    let ok((c_raw, raw_back)) = prepare_for_client(codec, payload.copy(), false) else panic("decompress for non-zstd client")
+    assert_true(c_raw == COLUMN_CODEC_RAW and raw_back == v20_64, "raw client gets exact bytes")
+
+    // Full VoxelColumn S2C packet frame
+    let ok(pkt) = encode_voxel_column(3, -5, String("minecraft:overworld"), 1797930000i64, COLUMN_SOURCE_STORE, true, v20_64) else panic("voxel col pkt")
+    var r = WireReader.new(pkt)
+    let ok(p_cx) = r.read_i32() else panic("pkt cx")
+    let ok(p_cz) = r.read_i32() else panic("pkt cz")
+    let ok(p_dim) = r.read_utf(256) else panic("pkt dim")
+    let ok(p_ts) = r.read_i64() else panic("pkt ts")
+    let ok(p_src) = r.read_u8() else panic("pkt source")
+    let ok(p_cod) = r.read_u8() else panic("pkt codec")
+    assert_true(p_cx == 3, "pkt cx")
+    assert_true(p_cz == -5, "pkt cz")
+    assert_true(p_dim == "minecraft:overworld", "pkt dim")
+    assert_true(p_ts == 1797930000i64, "pkt ts")
+    assert_true(p_src == COLUMN_SOURCE_STORE, "pkt source")
+    assert_true(p_cod == COLUMN_CODEC_ZSTD, "pkt codec zstd")
+    let ok(framed_sec) = r.read_byte_array(2097152) else panic("pkt sec bytes")
+    let ok(decompressed) = zstd.decompress(framed_sec) else panic("zstd decompress")
+    assert_true(decompressed == v20_64, "pkt decompressed matches v20")
+}
+
+fn main() {
+    test_positions()
+    test_varint_and_zigzag()
+    test_identity()
+    test_handshake_and_session_config()
+    test_batch_and_summary_and_far_players()
+    test_v20_transcode_and_zstd()
+    println("calcite-lss wire_test: ALL PASSED")
+}

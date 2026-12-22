@@ -31,8 +31,8 @@ Enables clients running **LOD Server Support (LSS)** / **Voxy Server Side (VSS)*
 2. Grant the `modded_clients` capability in `plugins/capabilities.toml` (all other requested capabilities — `events`, `commands`, `world_write`, `persistence`, `sqlite` — are granted on request):
 
 ```toml
-[lss]
-allow = ["modded_clients"]
+[plugins.lss]
+grant = ["modded_clients"]
 ```
 
 3. Start Calcite. The plugin generates `plugins/lss/config.toml` and initializes `plugins/lss/plugin.sqlite`.

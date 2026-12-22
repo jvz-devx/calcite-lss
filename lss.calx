@@ -23,6 +23,7 @@ import calcite.{
     Connection,
     GAME_MODE_SPECTATOR,
     GlobalCtx,
+    HEIGHTMAP_WORLD_SURFACE,
     LOG_LEVEL_INFO,
     LOG_LEVEL_WARN,
     MESSAGE_TARGET_PLAYER,
@@ -188,8 +189,8 @@ pub struct Config {
     pub far_players_send_spectators: bool = false
     /// Automatically cache loaded chunks into SQLite on chunk_load.
     pub cache_on_chunk_load: bool = true
-    /// Maximum terrain_request tickets submitted per pregen tick (every 2 server ticks).
-    pub pregen_requests_per_tick: i32 = 16
+    /// Chunk tile width (odd, 1..9, default 5 = 5x5 chunks) for /lsslod pregen sliding window.
+    pub pregen_tile_size: i32 = 5
 }
 
 @permission("lss.use")
@@ -316,8 +317,17 @@ pub struct GlobalState {
     pub pregen_center_x: i32 = 0
     pub pregen_center_z: i32 = 0
     pub pregen_radius: i32 = 0
-    pub pregen_cursor: i64 = 0
-    pub pregen_total: i64 = 0
+    pub pregen_tile_size: i32 = 5
+    pub pregen_tile_cursor: i64 = 0
+    pub pregen_tile_total: i64 = 0
+    pub pregen_chunks_done: i64 = 0
+    pub pregen_chunks_total: i64 = 0
+    pub pregen_inflight: bool = false
+    pub pregen_win_x0: i32 = 0
+    pub pregen_win_z0: i32 = 0
+    pub pregen_win_x1: i32 = 0
+    pub pregen_win_z1: i32 = 0
+    pub pregen_win_ticks: i32 = 0
     pub pregen_started_ms: i64 = 0
     pub pregen_last_log_ms: i64 = 0
 }
@@ -1440,7 +1450,7 @@ fn handle_far_frame_push(ctx: RegionCtx, m: FarFramePushMsg) ! AbiError {
     if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_FAR_PLAYER_UPDATES), m.updates_bytes) {}
 }
 
-// ---- Background LOD Pregenerator (spiral via terrain_request) ---------------
+// ---- Background LOD Pregenerator (sliding forceload spiral) -----------------
 
 fn normalize_dim_arg(raw: String) -> String {
     if raw == "overworld" or raw == "ow" {
@@ -1476,6 +1486,48 @@ fn parse_nonneg_i32(raw: String) -> i32? {
     return some(i32.wrap(acc))
 }
 
+fn pregen_tile_bounds(center_x: i32, center_z: i32, radius: i32, tile_size: i32, tile_index: i64) -> (i32, i32, i32, i32)? {
+    let (tx, tz) = spiral_offset(tile_index)
+    let half = tile_size / 2
+    let min_x = center_x - radius
+    let max_x = center_x + radius
+    let min_z = center_z - radius
+    let max_z = center_z + radius
+    let x0 = (center_x + tx * tile_size - half).max(min_x)
+    let x1 = (center_x + tx * tile_size + half).min(max_x)
+    let z0 = (center_z + tz * tile_size - half).max(min_z)
+    let z1 = (center_z + tz * tile_size + half).min(max_z)
+    if x0 > x1 or z0 > z1 {
+        return none
+    }
+    return some((x0, z0, x1, z1))
+}
+
+fn release_pregen_window(ctx: GlobalCtx, gs: mut GlobalState) {
+    if not gs.pregen_inflight {
+        return
+    }
+    let bx0 = gs.pregen_win_x0 * 16
+    let bz0 = gs.pregen_win_z0 * 16
+    let bx1 = gs.pregen_win_x1 * 16
+    let bz1 = gs.pregen_win_z1 * 16
+    let cmd = "execute in {gs.pregen_dim} run forceload remove {bx0} {bz0} {bx1} {bz1}"
+    if let err(_) = ctx.command_run_console(cmd) {}
+    gs.pregen_inflight = false
+    gs.pregen_win_ticks = 0
+}
+
+fn pregen_window_ready(ctx: GlobalCtx, world: World, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+    let mx = (x0 + x1) / 2
+    let mz = (z0 + z1) / 2
+    if let err(_) = ctx.terrain_top_y(world, x0 * 16, z0 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
+    if let err(_) = ctx.terrain_top_y(world, x1 * 16, z0 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
+    if let err(_) = ctx.terrain_top_y(world, x0 * 16, z1 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
+    if let err(_) = ctx.terrain_top_y(world, x1 * 16, z1 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
+    if let err(_) = ctx.terrain_top_y(world, mx * 16, mz * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
+    return true
+}
+
 @every(ticks: 2)
 pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     var gs = try GlobalState.of(ctx)
@@ -1484,6 +1536,7 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     }
     let cfg = try Config.get(ctx)
     if not cfg.enabled {
+        release_pregen_window(ctx, mut gs)
         gs.pregen_active = false
         try gs.put(ctx)
         if let err(_) = ctx.log(LOG_LEVEL_WARN, String("lss: pregen paused because enabled=false")) {}
@@ -1492,6 +1545,7 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     let world = match ctx.world_by_name(gs.pregen_dim.copy()) {
         ok(w) => w,
         err(e) => {
+            release_pregen_window(ctx, mut gs)
             gs.pregen_active = false
             try gs.put(ctx)
             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; world {gs.pregen_dim} unavailable (code={e.code})") {}
@@ -1499,71 +1553,86 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         },
     }
 
-    let per_tick = cfg.pregen_requests_per_tick.max(1).min(128)
-    var submitted = 0
-    var advanced = false
-    while submitted < per_tick and gs.pregen_cursor < gs.pregen_total {
-        let (dx, dz) = spiral_offset(gs.pregen_cursor)
-        let cx = gs.pregen_center_x + dx
-        let cz = gs.pregen_center_z + dz
-        match ctx.terrain_request(world, cx * 16, cz * 16) {
-            ok => {
-                gs.pregen_cursor += 1i64
-                submitted += 1
-                advanced = true
-            },
-            err(e) => {
-                if e.code == STATUS_BUDGET_EXCEEDED {
-                    break
-                }
-                gs.pregen_active = false
-                try gs.put(ctx)
-                if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped on terrain_request error code={e.code} at ({cx},{cz})") {}
-                return
-            },
+    if gs.pregen_inflight {
+        gs.pregen_win_ticks += 1
+        let ready = gs.pregen_win_ticks >= 2 and
+            pregen_window_ready(ctx, world, gs.pregen_win_x0, gs.pregen_win_z0, gs.pregen_win_x1, gs.pregen_win_z1)
+        let timed_out = gs.pregen_win_ticks >= 100
+        if not ready and not timed_out {
+            try gs.put(ctx)
+            return
         }
+        let tile_chunks = i64(gs.pregen_win_x1 - gs.pregen_win_x0 + 1) * i64(gs.pregen_win_z1 - gs.pregen_win_z0 + 1)
+        release_pregen_window(ctx, mut gs)
+        gs.pregen_chunks_done += tile_chunks
+        gs.pregen_tile_cursor += 1i64
+    }
+
+    // Advance to next non-empty clamped tile
+    var next_bounds: (i32, i32, i32, i32)? = none
+    while gs.pregen_tile_cursor < gs.pregen_tile_total {
+        if let b = pregen_tile_bounds(gs.pregen_center_x, gs.pregen_center_z, gs.pregen_radius, gs.pregen_tile_size, gs.pregen_tile_cursor) {
+            next_bounds = some(b)
+            break
+        }
+        gs.pregen_tile_cursor += 1i64
     }
 
     let now_ms = try ctx.server_now_millis()
-    if gs.pregen_cursor >= gs.pregen_total {
+    if let (x0, z0, x1, z1) = next_bounds {
+        let bx0 = x0 * 16
+        let bz0 = z0 * 16
+        let bx1 = x1 * 16
+        let bz1 = z1 * 16
+        let cmd = "execute in {gs.pregen_dim} run forceload add {bx0} {bz0} {bx1} {bz1}"
+        if let err(e) = ctx.command_run_console(cmd) {
+            gs.pregen_active = false
+            try gs.put(ctx)
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; console forceload failed (code={e.code}, grant `console` in capabilities.toml if require-trusted-plugins=true)") {}
+            return
+        }
+        gs.pregen_inflight = true
+        gs.pregen_win_x0 = x0
+        gs.pregen_win_z0 = z0
+        gs.pregen_win_x1 = x1
+        gs.pregen_win_z1 = z1
+        gs.pregen_win_ticks = 0
+    } else {
         gs.pregen_active = false
         gs.pregen_last_log_ms = now_ms
         try gs.put(ctx)
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
         let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
-        let rate = gs.pregen_total / elapsed_s.max(1i64)
-        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: queued {gs.pregen_total} chunks (r={gs.pregen_radius}) in {elapsed_s}s (~{rate} chunks/s)") {}
+        let rate = gs.pregen_chunks_done / elapsed_s.max(1i64)
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: {gs.pregen_chunks_done}/{gs.pregen_chunks_total} chunks (r={gs.pregen_radius}) in {elapsed_s}s (~{rate} chunks/s)") {}
         return
     }
 
     if now_ms - gs.pregen_last_log_ms >= 10000i64 {
         gs.pregen_last_log_ms = now_ms
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
-        let pct = if gs.pregen_total > 0i64 { (gs.pregen_cursor * 100i64) / gs.pregen_total } else { 0i64 }
+        let pct = if gs.pregen_chunks_total > 0i64 { (gs.pregen_chunks_done * 100i64) / gs.pregen_chunks_total } else { 0i64 }
         let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
-        let rate = gs.pregen_cursor / elapsed_s.max(1i64)
-        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen {gs.pregen_dim} {gs.pregen_cursor}/{gs.pregen_total} ({pct}%, ~{rate} chunks/s, storeRows={gs.last_diag_store_rows})") {}
-        advanced = true
+        let rate = gs.pregen_chunks_done / elapsed_s.max(1i64)
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen {gs.pregen_dim} {gs.pregen_chunks_done}/{gs.pregen_chunks_total} ({pct}%, ~{rate} chunks/s, storeRows={gs.last_diag_store_rows})") {}
     }
 
-    if advanced {
-        try gs.put(ctx)
-    }
+    try gs.put(ctx)
 }
 
 // ---- Commands (/lsslod and /vsslod) -----------------------------------------
 
 fn format_pregen_status(gs: GlobalState, now_ms: i64) -> String {
     if not gs.pregen_active {
-        if gs.pregen_total > 0i64 {
-            return "LSS pregen: idle (last run: {gs.pregen_dim} r={gs.pregen_radius} around {gs.pregen_center_x},{gs.pregen_center_z}, {gs.pregen_cursor}/{gs.pregen_total} chunks, storeRows={gs.last_diag_store_rows})"
+        if gs.pregen_chunks_total > 0i64 {
+            return "LSS pregen: idle (last run: {gs.pregen_dim} r={gs.pregen_radius} around {gs.pregen_center_x},{gs.pregen_center_z}, {gs.pregen_chunks_done}/{gs.pregen_chunks_total} chunks, storeRows={gs.last_diag_store_rows})"
         }
         return "LSS pregen: idle (storeRows={gs.last_diag_store_rows}). Usage: /lsslod pregen <chunk_radius> [overworld|nether|end]"
     }
-    let pct = if gs.pregen_total > 0i64 { (gs.pregen_cursor * 100i64) / gs.pregen_total } else { 0i64 }
+    let pct = if gs.pregen_chunks_total > 0i64 { (gs.pregen_chunks_done * 100i64) / gs.pregen_chunks_total } else { 0i64 }
     let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
-    let rate = gs.pregen_cursor / elapsed_s.max(1i64)
-    return "LSS pregen: running {gs.pregen_dim} r={gs.pregen_radius} around ({gs.pregen_center_x},{gs.pregen_center_z}) — {gs.pregen_cursor}/{gs.pregen_total} ({pct}%), {elapsed_s}s (~{rate} chunks/s), storeRows={gs.last_diag_store_rows}"
+    let rate = gs.pregen_chunks_done / elapsed_s.max(1i64)
+    return "LSS pregen: running {gs.pregen_dim} r={gs.pregen_radius} around ({gs.pregen_center_x},{gs.pregen_center_z}) — {gs.pregen_chunks_done}/{gs.pregen_chunks_total} ({pct}%), {elapsed_s}s (~{rate} chunks/s), storeRows={gs.last_diag_store_rows}"
 }
 
 @command("lsslod", aliases: "vsslod", requires: "lss.admin")
@@ -1580,7 +1649,7 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
     if action == "diag" or action == "stats" {
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
         let pregen_str = if gs.pregen_active {
-            "active({gs.pregen_cursor}/{gs.pregen_total})"
+            "active({gs.pregen_chunks_done}/{gs.pregen_chunks_total})"
         } else {
             String("idle")
         }
@@ -1601,9 +1670,10 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
             if not gs.pregen_active {
                 return Text.plain("LSS pregen: not running.")
             }
-            let done = gs.pregen_cursor
-            let total = gs.pregen_total
+            let done = gs.pregen_chunks_done
+            let total = gs.pregen_chunks_total
             let dim = gs.pregen_dim.copy()
+            release_pregen_window(ctx, mut gs)
             gs.pregen_active = false
             if let err(e) = gs.put(ctx) {
                 fail Text.plain("LSS pregen stop error: {e.code}")
@@ -1612,7 +1682,7 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
             return Text.plain("LSS pregen stopped for {dim} at {done}/{total} chunks.")
         }
         if gs.pregen_active {
-            fail Text.plain("LSS pregen is already running ({gs.pregen_dim} {gs.pregen_cursor}/{gs.pregen_total}). Run `/lsslod pregen stop` first.")
+            fail Text.plain("LSS pregen is already running ({gs.pregen_dim} {gs.pregen_chunks_done}/{gs.pregen_chunks_total}). Run `/lsslod pregen stop` first.")
         }
         if not cfg.enabled {
             fail Text.plain("LSS is disabled in plugins/lss/config.toml (enabled = false).")
@@ -1632,22 +1702,36 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
         if let err(e) = ctx.world_by_name(dim.copy()) {
             fail Text.plain("Unknown or unloaded dimension `{dim}` (code={e.code}).")
         }
-        let side = 2i64 * i64(radius) + 1i64
-        let total = side * side
+        var tile_size = cfg.pregen_tile_size.max(1).min(9)
+        if tile_size % 2 == 0 {
+            tile_size += 1
+        }
+        let half = tile_size / 2
+        let tile_radius = (radius + half) / tile_size
+        let tile_side = 2i64 * i64(tile_radius) + 1i64
+        let tile_total = tile_side * tile_side
+        let chunk_side = 2i64 * i64(radius) + 1i64
+        let chunk_total = chunk_side * chunk_side
+
         gs.pregen_active = true
         gs.pregen_dim = dim.copy()
         gs.pregen_center_x = 0
         gs.pregen_center_z = 0
         gs.pregen_radius = radius
-        gs.pregen_cursor = 0i64
-        gs.pregen_total = total
+        gs.pregen_tile_size = tile_size
+        gs.pregen_tile_cursor = 0i64
+        gs.pregen_tile_total = tile_total
+        gs.pregen_chunks_done = 0i64
+        gs.pregen_chunks_total = chunk_total
+        gs.pregen_inflight = false
+        gs.pregen_win_ticks = 0
         gs.pregen_started_ms = now_ms
         gs.pregen_last_log_ms = now_ms
         if let err(e) = gs.put(ctx) {
             fail Text.plain("LSS pregen state save error: {e.code}")
         }
-        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: started LOD pregen for {dim} radius={radius} chunks ({total} chunks around 0,0)") {}
-        return Text.plain("LSS pregen started: {dim} radius={radius} chunks ({total} chunks around 0,0). Track with `/lsslod pregen status` or stop with `/lsslod pregen stop`.")
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: started LOD pregen for {dim} radius={radius} chunks ({chunk_total} chunks in {tile_size}x{tile_size} tiles around 0,0)") {}
+        return Text.plain("LSS pregen started: {dim} radius={radius} chunks ({chunk_total} chunks around 0,0). Track with `/lsslod pregen status` or stop with `/lsslod pregen stop`.")
     }
     if action == "reload" {
         let players = match ctx.server_players() {

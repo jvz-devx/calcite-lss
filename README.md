@@ -28,15 +28,15 @@ Enables clients running **LOD Server Support (LSS)** / **Voxy Server Side (VSS)*
 ## Installation
 
 1. Build or download `lss.calcite` and place it in your Calcite server's `plugins/` folder.
-2. Grant the `modded_clients` capability in `plugins/capabilities.toml` (all other requested capabilities — `events`, `commands`, `world_write`, `persistence`, `sqlite` — are granted on request):
+2. Grant the `modded_clients` and `console` capabilities in `plugins/capabilities.toml` (`console` is used for `/lsslod pregen` sliding `forceload` windows):
 
 ```toml
 [plugins.lss]
-grant = ["modded_clients"]
+grant = ["modded_clients", "console"]
 ```
 
 3. Start Calcite. The plugin generates `plugins/lss/config.toml` and initializes `plugins/lss/plugin.sqlite`.
-4. *(Recommended)* Run `/pregen` to pre-warm your world — every generated chunk is automatically transcoded and stored in the SQLite LOD cache.
+4. *(Optional)* Run `/lsslod pregen <radius> [overworld|nether|end]` to pre-warm your SQLite LOD cache around `(0, 0)`.
 
 ## Commands & Permissions
 
@@ -78,10 +78,10 @@ far_players_min_blocks = 128
 far_players_cadence_ticks = 10
 far_players_send_spectators = false
 cache_on_chunk_load = true
-pregen_requests_per_tick = 16
+pregen_tile_size = 5
 ```
 
-For fast `/lsslod pregen` on multi-core servers, raise `plugin-terrain-tickets` (e.g. `128`) and lower `plugin-terrain-ready-ticks` (e.g. `2`) in `calcite.properties`.
+`/lsslod pregen <radius> [dim]` slides a non-overlapping `5x5`-chunk `forceload` window outward in spiral order, caching each loaded chunk into `plugins/lss/plugin.sqlite` and immediately releasing each window when ready (and on `/lsslod pregen stop`).
 
 ## Building & Testing
 

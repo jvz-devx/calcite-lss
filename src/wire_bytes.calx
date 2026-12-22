@@ -285,3 +285,51 @@ impl WireWriter {
         return self.buf.copy()
     }
 }
+
+/// Exact integer floor square root for non-negative `i64`.
+pub fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0i64 {
+        return 0i64
+    }
+    var lo = 1i64
+    var hi = if n < 3037000499i64 { n } else { 3037000499i64 }
+    var ans = 1i64
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2i64
+        let sq = mid * mid
+        if sq == n {
+            return mid
+        }
+        if sq < n {
+            ans = mid
+            lo = mid + 1i64
+        } else {
+            hi = mid - 1i64
+        }
+    }
+    return ans
+}
+
+/// Maps a 0-based outward spiral index to `(dx, dz)` chunk offsets around `(0, 0)`.
+/// Indices `0 .. (2*R + 1)^2 - 1` cover the exact `[-R, R] x [-R, R]` square
+/// in non-decreasing Chebyshev ring order with O(1) memory and time.
+pub fn spiral_offset(index: i64) -> (i32, i32) {
+    if index <= 0i64 {
+        return (0, 0)
+    }
+    let root = isqrt_i64(index)
+    let k = (root + 1i64) / 2i64
+    let inner = 2i64 * k - 1i64
+    let offset = index - inner * inner
+    let side = 2i64 * k
+    if offset < side {
+        return (i32.wrap(k), i32.wrap(-k + 1i64 + offset))
+    }
+    if offset < 2i64 * side {
+        return (i32.wrap(k - 1i64 - (offset - side)), i32.wrap(k))
+    }
+    if offset < 3i64 * side {
+        return (i32.wrap(-k), i32.wrap(k - 1i64 - (offset - 2i64 * side)))
+    }
+    return (i32.wrap(-k + 1i64 + (offset - 3i64 * side)), i32.wrap(-k))
+}

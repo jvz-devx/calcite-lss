@@ -473,7 +473,7 @@ int main(void) {
     assert(mock.perm_count == 3);
     assert(mock.cmd_count == 2);
     assert(mock.event_count == 8);
-    assert(mock.task_count == 2);
+    assert(mock.task_count == 3);
     assert(mock.sql_count == 2);
     assert(mock.config_default_written >= 1);
 

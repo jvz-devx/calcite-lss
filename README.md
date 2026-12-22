@@ -42,7 +42,10 @@ grant = ["modded_clients"]
 
 | Command | Permission | Description |
 | --- | --- | --- |
-| `/lsslod diag` (`/vsslod diag`) | `lss.admin` (OP) | Show config, protocol version, dirty queue, and SQLite row count |
+| `/lsslod pregen <radius> [dim]` | `lss.admin` (OP) | Spiral-pregenerate and cache LODs around `(0, 0)` (radius in chunks `1..512`, optional `overworld`/`nether`/`end`) |
+| `/lsslod pregen status` | `lss.admin` (OP) | Show active/last LOD pregen progress, rate, and cached `storeRows` |
+| `/lsslod pregen stop` | `lss.admin` (OP) | Cancel an active LOD pregen |
+| `/lsslod diag` (`/vsslod diag`) | `lss.admin` (OP) | Show config, protocol version, pregen status, dirty queue, and SQLite row count |
 | `/lsslod stats` (`/vsslod stats`) | `lss.admin` (OP) | Show diagnostic & transfer overview |
 | `/lsslod reload` (`/vsslod reload`) | `lss.admin` (OP) | Push updated `lss:session_config` to all connected clients |
 | `/lsslod clearcache` (`/vsslod clearcache`) | `lss.admin` (OP) | Wipe SQLite `lod_columns` and `region_stamps` cache |
@@ -75,7 +78,10 @@ far_players_min_blocks = 128
 far_players_cadence_ticks = 10
 far_players_send_spectators = false
 cache_on_chunk_load = true
+pregen_requests_per_tick = 16
 ```
+
+For fast `/lsslod pregen` on multi-core servers, raise `plugin-terrain-tickets` (e.g. `128`) and lower `plugin-terrain-ready-ticks` (e.g. `2`) in `calcite.properties`.
 
 ## Building & Testing
 

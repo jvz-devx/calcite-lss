@@ -99,7 +99,7 @@ import src.protocol.{
     quantize_vel,
 }
 import src.v20_codec.{compress_v20_for_store, prepare_for_client, transcode_chunk_nbt_to_v20}
-import src.wire_bytes.{chebyshev_distance, pack_position, region_coord, unpack_x, unpack_z}
+import src.wire_bytes.{chebyshev_distance, pack_position, region_coord, spiral_offset, unpack_x, unpack_z}
 
 const CURRENT_CONN: u64 = 0x0900000000000000
 const SQL_CB_SCHEMA: u32 = 1001
@@ -141,6 +141,7 @@ pub struct LssPlugin {
     on_player_quit: OnPlayerQuit
     tick_broadcast: TickBroadcast
     tick_far_players: TickFarPlayers
+    tick_pregen: TickPregen
 }
 
 // ---- Configuration & Permissions --------------------------------------------
@@ -187,6 +188,8 @@ pub struct Config {
     pub far_players_send_spectators: bool = false
     /// Automatically cache loaded chunks into SQLite on chunk_load.
     pub cache_on_chunk_load: bool = true
+    /// Maximum terrain_request tickets submitted per pregen tick (every 2 server ticks).
+    pub pregen_requests_per_tick: i32 = 16
 }
 
 @permission("lss.use")
@@ -308,6 +311,15 @@ pub struct GlobalState {
     pub next_roster_index: i32 = 0
     pub far_samples: List<FarPlayerSample> = []
     pub last_diag_store_rows: i64 = -1
+    pub pregen_active: bool = false
+    pub pregen_dim: String = "minecraft:overworld"
+    pub pregen_center_x: i32 = 0
+    pub pregen_center_z: i32 = 0
+    pub pregen_radius: i32 = 0
+    pub pregen_cursor: i64 = 0
+    pub pregen_total: i64 = 0
+    pub pregen_started_ms: i64 = 0
+    pub pregen_last_log_ms: i64 = 0
 }
 
 // ---- Inter-scope Messages ---------------------------------------------------
@@ -1428,23 +1440,214 @@ fn handle_far_frame_push(ctx: RegionCtx, m: FarFramePushMsg) ! AbiError {
     if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_FAR_PLAYER_UPDATES), m.updates_bytes) {}
 }
 
+// ---- Background LOD Pregenerator (spiral via terrain_request) ---------------
+
+fn normalize_dim_arg(raw: String) -> String {
+    if raw == "overworld" or raw == "ow" {
+        return String("minecraft:overworld")
+    }
+    if raw == "nether" or raw == "the_nether" {
+        return String("minecraft:the_nether")
+    }
+    if raw == "end" or raw == "the_end" {
+        return String("minecraft:the_end")
+    }
+    if raw.contains(":") {
+        return raw.copy()
+    }
+    return "minecraft:{raw}"
+}
+
+fn parse_nonneg_i32(raw: String) -> i32? {
+    let bytes = raw.to_bytes()
+    if bytes.is_empty() or bytes.len() > 9 {
+        return none
+    }
+    var acc: i64 = 0
+    for b in bytes {
+        if b < 48u8 or b > 57u8 {
+            return none
+        }
+        acc = acc * 10i64 + i64(b - 48u8)
+        if acc > 2147483647i64 {
+            return none
+        }
+    }
+    return some(i32.wrap(acc))
+}
+
+@every(ticks: 2)
+pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
+    var gs = try GlobalState.of(ctx)
+    if not gs.pregen_active {
+        return
+    }
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled {
+        gs.pregen_active = false
+        try gs.put(ctx)
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, String("lss: pregen paused because enabled=false")) {}
+        return
+    }
+    let world = match ctx.world_by_name(gs.pregen_dim.copy()) {
+        ok(w) => w,
+        err(e) => {
+            gs.pregen_active = false
+            try gs.put(ctx)
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; world {gs.pregen_dim} unavailable (code={e.code})") {}
+            return
+        },
+    }
+
+    let per_tick = cfg.pregen_requests_per_tick.max(1).min(128)
+    var submitted = 0
+    var advanced = false
+    while submitted < per_tick and gs.pregen_cursor < gs.pregen_total {
+        let (dx, dz) = spiral_offset(gs.pregen_cursor)
+        let cx = gs.pregen_center_x + dx
+        let cz = gs.pregen_center_z + dz
+        match ctx.terrain_request(world, cx * 16, cz * 16) {
+            ok => {
+                gs.pregen_cursor += 1i64
+                submitted += 1
+                advanced = true
+            },
+            err(e) => {
+                if e.code == STATUS_BUDGET_EXCEEDED {
+                    break
+                }
+                gs.pregen_active = false
+                try gs.put(ctx)
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped on terrain_request error code={e.code} at ({cx},{cz})") {}
+                return
+            },
+        }
+    }
+
+    let now_ms = try ctx.server_now_millis()
+    if gs.pregen_cursor >= gs.pregen_total {
+        gs.pregen_active = false
+        gs.pregen_last_log_ms = now_ms
+        try gs.put(ctx)
+        if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
+        let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
+        let rate = gs.pregen_total / elapsed_s.max(1i64)
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: queued {gs.pregen_total} chunks (r={gs.pregen_radius}) in {elapsed_s}s (~{rate} chunks/s)") {}
+        return
+    }
+
+    if now_ms - gs.pregen_last_log_ms >= 10000i64 {
+        gs.pregen_last_log_ms = now_ms
+        if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
+        let pct = if gs.pregen_total > 0i64 { (gs.pregen_cursor * 100i64) / gs.pregen_total } else { 0i64 }
+        let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
+        let rate = gs.pregen_cursor / elapsed_s.max(1i64)
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen {gs.pregen_dim} {gs.pregen_cursor}/{gs.pregen_total} ({pct}%, ~{rate} chunks/s, storeRows={gs.last_diag_store_rows})") {}
+        advanced = true
+    }
+
+    if advanced {
+        try gs.put(ctx)
+    }
+}
+
 // ---- Commands (/lsslod and /vsslod) -----------------------------------------
 
+fn format_pregen_status(gs: GlobalState, now_ms: i64) -> String {
+    if not gs.pregen_active {
+        if gs.pregen_total > 0i64 {
+            return "LSS pregen: idle (last run: {gs.pregen_dim} r={gs.pregen_radius} around {gs.pregen_center_x},{gs.pregen_center_z}, {gs.pregen_cursor}/{gs.pregen_total} chunks, storeRows={gs.last_diag_store_rows})"
+        }
+        return "LSS pregen: idle (storeRows={gs.last_diag_store_rows}). Usage: /lsslod pregen <chunk_radius> [overworld|nether|end]"
+    }
+    let pct = if gs.pregen_total > 0i64 { (gs.pregen_cursor * 100i64) / gs.pregen_total } else { 0i64 }
+    let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
+    let rate = gs.pregen_cursor / elapsed_s.max(1i64)
+    return "LSS pregen: running {gs.pregen_dim} r={gs.pregen_radius} around ({gs.pregen_center_x},{gs.pregen_center_z}) — {gs.pregen_cursor}/{gs.pregen_total} ({pct}%), {elapsed_s}s (~{rate} chunks/s), storeRows={gs.last_diag_store_rows}"
+}
+
 @command("lsslod", aliases: "vsslod", requires: "lss.admin")
-pub fn lsslod(ctx: GlobalCtx, sub: String?) -> Text ! Text {
+pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Text ! Text {
     let action = sub.copy() ?? String("help")
     let cfg = match Config.get(ctx) {
         ok(c) => c,
         err(e) => fail Text.plain("LSS config error: {e.code}"),
     }
-    let gs = match GlobalState.of(ctx) {
+    var gs = match GlobalState.of(ctx) {
         ok(s) => s,
         err(e) => fail Text.plain("LSS state error: {e.code}"),
     }
     if action == "diag" or action == "stats" {
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
-        let msg = "LSS diag: enabled={cfg.enabled} proto=v{PROTOCOL_VERSION} dataVersion={SERVER_DATA_VERSION} dist(OW={cfg.lod_distance_overworld},N={cfg.lod_distance_nether},E={cfg.lod_distance_end}) zstd={cfg.zstd_columns} gen={cfg.generation_enabled} farPlayers={cfg.far_players_mode} dirtyQueued={gs.dirty_queue.len()} dirtyBroadcasts={gs.total_dirty_broadcasts} storeRows={gs.last_diag_store_rows}"
+        let pregen_str = if gs.pregen_active {
+            "active({gs.pregen_cursor}/{gs.pregen_total})"
+        } else {
+            String("idle")
+        }
+        let msg = "LSS diag: enabled={cfg.enabled} proto=v{PROTOCOL_VERSION} dataVersion={SERVER_DATA_VERSION} dist(OW={cfg.lod_distance_overworld},N={cfg.lod_distance_nether},E={cfg.lod_distance_end}) zstd={cfg.zstd_columns} gen={cfg.generation_enabled} farPlayers={cfg.far_players_mode} pregen={pregen_str} dirtyQueued={gs.dirty_queue.len()} dirtyBroadcasts={gs.total_dirty_broadcasts} storeRows={gs.last_diag_store_rows}"
         return Text.plain(msg)
+    }
+    if action == "pregen" {
+        let now_ms = match ctx.server_now_millis() {
+            ok(t) => t,
+            err(_) => 0i64,
+        }
+        let sub_arg = arg1.copy() ?? String("status")
+        if sub_arg == "status" {
+            if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
+            return Text.plain(format_pregen_status(gs, now_ms))
+        }
+        if sub_arg == "stop" or sub_arg == "cancel" {
+            if not gs.pregen_active {
+                return Text.plain("LSS pregen: not running.")
+            }
+            let done = gs.pregen_cursor
+            let total = gs.pregen_total
+            let dim = gs.pregen_dim.copy()
+            gs.pregen_active = false
+            if let err(e) = gs.put(ctx) {
+                fail Text.plain("LSS pregen stop error: {e.code}")
+            }
+            if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen cancelled for {dim} at {done}/{total}") {}
+            return Text.plain("LSS pregen stopped for {dim} at {done}/{total} chunks.")
+        }
+        if gs.pregen_active {
+            fail Text.plain("LSS pregen is already running ({gs.pregen_dim} {gs.pregen_cursor}/{gs.pregen_total}). Run `/lsslod pregen stop` first.")
+        }
+        if not cfg.enabled {
+            fail Text.plain("LSS is disabled in plugins/lss/config.toml (enabled = false).")
+        }
+        if not cfg.cache_on_chunk_load {
+            fail Text.plain("LSS pregen requires cache_on_chunk_load = true in plugins/lss/config.toml.")
+        }
+        let radius = parse_nonneg_i32(sub_arg.copy()) else fail Text.plain("Invalid radius `{sub_arg}`. Usage: /lsslod pregen <1..512> [overworld|nether|end] | status | stop")
+        if radius < 1 or radius > 512 {
+            fail Text.plain("Radius must be between 1 and 512 chunks (got {radius}).")
+        }
+        let dim = if let d = arg2.copy() {
+            normalize_dim_arg(d)
+        } else {
+            String("minecraft:overworld")
+        }
+        if let err(e) = ctx.world_by_name(dim.copy()) {
+            fail Text.plain("Unknown or unloaded dimension `{dim}` (code={e.code}).")
+        }
+        let side = 2i64 * i64(radius) + 1i64
+        let total = side * side
+        gs.pregen_active = true
+        gs.pregen_dim = dim.copy()
+        gs.pregen_center_x = 0
+        gs.pregen_center_z = 0
+        gs.pregen_radius = radius
+        gs.pregen_cursor = 0i64
+        gs.pregen_total = total
+        gs.pregen_started_ms = now_ms
+        gs.pregen_last_log_ms = now_ms
+        if let err(e) = gs.put(ctx) {
+            fail Text.plain("LSS pregen state save error: {e.code}")
+        }
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: started LOD pregen for {dim} radius={radius} chunks ({total} chunks around 0,0)") {}
+        return Text.plain("LSS pregen started: {dim} radius={radius} chunks ({total} chunks around 0,0). Track with `/lsslod pregen status` or stop with `/lsslod pregen stop`.")
     }
     if action == "reload" {
         let players = match ctx.server_players() {
@@ -1466,5 +1669,5 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?) -> Text ! Text {
         }
         return Text.plain("LSS: queued SQLite LOD cache wipe.")
     }
-    return Text.plain("LSS v0.1.0 (Voxy / LOD Server Support protocol v20): /lsslod <stats|diag|reload|clearcache|help>")
+    return Text.plain("LSS v0.1.0 (Voxy / LOD Server Support protocol v20): /lsslod <pregen <radius> [dim]|pregen status|pregen stop|stats|diag|reload|clearcache|help>")
 }

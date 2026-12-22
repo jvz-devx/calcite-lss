@@ -60,8 +60,10 @@ import src.wire_bytes.{
     WireReader,
     WireWriter,
     chebyshev_distance,
+    isqrt_i64,
     pack_position,
     pack_region_of,
+    spiral_offset,
     unpack_x,
     unpack_z,
 }
@@ -464,6 +466,34 @@ fn test_mc_26_4_palette_encoding() {
     assert_true(v20_26 == v20_legacy, "MC 26.4 palette encoding produces byte-identical v20 column to legacy NBT")
 }
 
+fn test_spiral_offset() {
+    assert_true(isqrt_i64(0i64) == 0i64, "isqrt 0")
+    assert_true(isqrt_i64(1i64) == 1i64, "isqrt 1")
+    assert_true(isqrt_i64(8i64) == 2i64, "isqrt 8")
+    assert_true(isqrt_i64(9i64) == 3i64, "isqrt 9")
+    assert_true(isqrt_i64(1050625i64) == 1025i64, "isqrt 1025^2")
+
+    // Verify 11x11 square (R=5 -> 121 chunks): bijective, bounded in [-5, 5],
+    // and non-decreasing Chebyshev distance from (0, 0).
+    let r = 5
+    let total = i64((2 * r + 1) * (2 * r + 1))
+    var seen = LinkedMap<i64, bool>()
+    var prev_ring = 0
+    var idx = 0i64
+    while idx < total {
+        let (dx, dz) = spiral_offset(idx)
+        assert_true(dx >= -r and dx <= r and dz >= -r and dz <= r, "spiral in bounds")
+        let ring = chebyshev_distance(dx, dz, 0, 0)
+        assert_true(ring >= prev_ring, "spiral rings non-decreasing")
+        prev_ring = ring
+        let key = pack_position(dx, dz)
+        assert_true(not seen.contains(key), "spiral unique coord")
+        seen.insert(key, true)
+        idx += 1i64
+    }
+    assert_true(seen.len() == usize.wrap(total), "spiral visits all 121 cells")
+}
+
 fn main() {
     test_positions()
     test_varint_and_zigzag()
@@ -472,5 +502,6 @@ fn main() {
     test_batch_and_summary_and_far_players()
     test_v20_transcode_and_zstd()
     test_mc_26_4_palette_encoding()
+    test_spiral_offset()
     println("calcite-lss wire_test: ALL PASSED")
 }

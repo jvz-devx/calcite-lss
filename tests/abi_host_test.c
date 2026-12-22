@@ -66,6 +66,8 @@ typedef struct {
     int event_count;
     int task_count;
     int sql_count;
+    uint64_t last_sql_op;
+    uint32_t last_sql_cb;
     int config_default_written;
     char* config_toml;
     size_t config_toml_len;
@@ -191,11 +193,40 @@ static int32_t mock_config_read(void* h, uint64_t ctx, uint8_t* out_ptr, size_t 
 
 static int32_t mock_async_sql(void* h, uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len,
                               const uint8_t* p_ptr, size_t p_len, uint32_t cb, uint64_t* out) {
-    (void)ctx; (void)p_ptr; (void)p_len; (void)cb;
+    (void)ctx; (void)p_ptr; (void)p_len;
     MockHost* m = (MockHost*)h;
     printf("[mock sql #%d] %.*s\n", m->sql_count + 1, (int)(sql_len > 90 ? 90 : sql_len), (const char*)sql_ptr);
     m->sql_count++;
     *out = (12ULL << 56) | (++m->next_id);
+    m->last_sql_op = *out;
+    m->last_sql_cb = cb;
+    return 0;
+}
+
+static int32_t mock_async_result(void* h, uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap) {
+    (void)ctx; (void)op;
+    /* Empty successful SQL IoResult network-NBT: { ok: 1b } */
+    static const uint8_t empty_ok_nbt[] = { 0x0A, 0x01, 0x00, 0x02, 'o', 'k', 0x01, 0x00 };
+    return return_bytes((MockHost*)h, empty_ok_nbt, sizeof(empty_ok_nbt), out_ptr, out_cap);
+}
+
+static int32_t mock_server_players(void* h, uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    (void)ctx;
+    uint8_t buf[88];
+    memset(buf, 0, sizeof(buf));
+    uint64_t p = PLAYER_HANDLE;
+    uint64_t w = WORLD_HANDLE;
+    uint32_t name_len = 4;
+    memcpy(buf + 0, &p, 8);
+    memcpy(buf + 8, &w, 8);
+    memcpy(buf + 64, &name_len, 4);
+    memcpy(buf + 68, "Test", 4);
+    return return_bytes((MockHost*)h, buf, sizeof(buf), out_ptr, out_cap);
+}
+
+static int32_t mock_world_by_name(void* h, uint64_t ctx, const uint8_t* ptr, size_t len, uint64_t* out) {
+    (void)h; (void)ctx; (void)ptr; (void)len;
+    *out = WORLD_HANDLE;
     return 0;
 }
 
@@ -439,9 +470,11 @@ int main(void) {
     host.scratch_read = mock_scratch_read;
     host.scratch_free = mock_scratch_free;
     host.server_now_millis = mock_server_now_millis;
+    host.server_players = mock_server_players;
     host.player_location = mock_player_location;
     host.player_connection = mock_player_connection;
     host.world_name = mock_world_name;
+    host.world_by_name = mock_world_by_name;
     host.chunk_at = mock_chunk_at;
     host.chunk_nbt_read = mock_chunk_nbt_read;
     host.event_subscribe = mock_event_subscribe;
@@ -454,6 +487,7 @@ int main(void) {
     host.task_schedule = mock_task_schedule;
     host.message_send = mock_message_send;
     host.async_sql = mock_async_sql;
+    host.async_result = mock_async_result;
     host.channel_register = mock_channel_register;
     host.custom_payload_send = mock_custom_payload_send;
     host.connection_player = mock_connection_player;
@@ -512,20 +546,29 @@ int main(void) {
     assert(st == 0);
     assert(mock.msg_count == 2);
 
-    /* Deliver batch request to RegionCtx -> serves in-memory chunk (0,0) + caches in SQLite */
+    /* Deliver batch request to RegionCtx -> SQLite-first SELECT lookup */
     mock.input = mock.msgs[1].payload;
     mock.input_len = mock.msgs[1].len;
     st = on_call(MAKE_CTX(SCOPE_REGION, 5), 3, mock.msgs[1].channel, (uint32_t)mock.input_len);
     assert(st == 0);
+    assert(mock.sql_count == 2); /* schema + SELECT lookup */
+
+    /* Deliver empty SQL lookup result (CALL_KIND_ASYNC=6) -> falls back to in-memory chunk (0,0) + batched INSERT */
+    uint8_t op_le[8];
+    memcpy(op_le, &mock.last_sql_op, 8);
+    mock.input = op_le;
+    mock.input_len = 8;
+    st = on_call(MAKE_CTX(SCOPE_REGION, 6), 6 /* CALL_KIND_ASYNC */, mock.last_sql_cb, 8);
+    assert(st == 0);
     assert(mock.sent_count == 2);
     assert(strcmp(mock.sent[1].channel, "lss:voxel_column") == 0);
     assert(mock.sent[1].len > 30);
-    /* Verify SQLite lod_columns upsert was issued (single statement per chunk) */
-    assert(mock.sql_count == 2);
-    printf("Verified live lss:voxel_column (%zu bytes) + SQLite upsert!\n", mock.sent[1].len);
+    /* Verify batched SQLite lod_columns upsert was issued after SQLite miss */
+    assert(mock.sql_count == 3);
+    printf("Verified SQLite-first lookup -> in-memory fallback lss:voxel_column (%zu bytes) + batched SQLite upsert!\n", mock.sent[1].len);
 
     /* 4. Unload */
-    st = on_unload(MAKE_CTX(SCOPE_GLOBAL, 6));
+    st = on_unload(MAKE_CTX(SCOPE_GLOBAL, 7));
     assert(st == 0);
 
     calx_shutdown();

@@ -117,6 +117,8 @@ const SQL_CB_CLEAR_CACHE: u32 = 1005
 const SQL_CB_DIAG_COUNT: u32 = 1006
 const SQL_CB_PREGEN_BARRIER: u32 = 1007
 const SQL_CB_PREGEN_TILE_CHECK: u32 = 1008
+const SQL_CB_PREGEN_COMMIT: u32 = 1009
+const SQL_CB_NOOP: u32 = 1010
 
 const PREGEN_ACTIVE_KEY: str = "lss_pregen_active"
 const PREGEN_SCAN_KEY: str = "lss_pregen_scan"
@@ -124,9 +126,11 @@ const PREGEN_PHASE_LOADING: i32 = 0
 const PREGEN_PHASE_ENCODING: i32 = 1
 const PREGEN_PHASE_CHECKING: i32 = 2
 const PREGEN_PHASE_VERIFIED: i32 = 3
-const PREGEN_TILES_PER_COMMIT: i32 = 2
+const PREGEN_MAX_RETRIES: i32 = 5
 
-const SQL_LOOKUP_BATCH_LIMIT: usize = 64
+const SQL_LOOKUP_QUERY_SIZE: usize = 12
+const SQL_LOOKUP_QUEUE_CAP: usize = 256
+const FALLBACK_MEM_ENCODE_CAP: usize = 4
 const SCRATCH_CHUNK_LEN: u32 = 65536
 const MAX_CHUNK_NBT_BYTES: usize = 4194304
 
@@ -252,6 +256,7 @@ pub struct PendingLookup {
     pub dimension: String
     pub positions: List<i64>
     pub client_timestamps: List<i64>
+    pub issued_ms: i64 = 0
 }
 
 @nbt
@@ -287,6 +292,9 @@ pub struct PlayerState {
     pub not_gen_sent: i64 = 0
     pub gen_requested: i64 = 0
     pub pending_lookups: List<PendingLookup> = []
+    pub queued_lookup_dim: String = ""
+    pub queued_lookup_pos: List<i64> = []
+    pub queued_lookup_ts: List<i64> = []
     pub pending_summaries: List<PendingSummary> = []
 }
 
@@ -367,6 +375,7 @@ pub struct GlobalState {
     pub pregen_pf_z1: i32 = 0
     pub pregen_tx_open: bool = false
     pub pregen_tx_tiles: i32 = 0
+    pub pregen_commit_failed: bool = false
     pub pregen_waiting_sql: bool = false
     pub pregen_sql_ticks: i32 = 0
     pub pregen_check_op: u64 = 0
@@ -537,6 +546,37 @@ impl Part for SqlBridge {
             return some(0)
         }
 
+        if cb == SQL_CB_PREGEN_COMMIT {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                if let ok(r) = result(ctx, op) {
+                    if not r.ok {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: SQLite tx failed: {r.error}") {}
+                        if not r.error.contains("no transaction") {
+                            if let err(_) = sql(ctx, String("ROLLBACK"), [], SQL_CB_NOOP) {}
+                            if let ok(gs_val) = GlobalState.of(ctx) {
+                                var gs = gs_val
+                                gs.pregen_commit_failed = true
+                                if let err(_) = gs.put(ctx) {}
+                            }
+                        }
+                    }
+                }
+            }
+            return some(0)
+        }
+
+        if cb == SQL_CB_NOOP {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                if let err(_) = result(ctx, op) {}
+            } else if scope == 1u64 {
+                let ctx = RegionCtx { token: token }
+                if let err(_) = result(ctx, op) {}
+            }
+            return some(0)
+        }
+
         if cb == SQL_CB_PREGEN_BARRIER {
             if scope == 2u64 {
                 let ctx = GlobalCtx { token: token }
@@ -560,8 +600,13 @@ impl Part for SqlBridge {
                     if not gs.pregen_active or not gs.pregen_inflight or gs.pregen_tile_phase != PREGEN_PHASE_CHECKING or op.raw != gs.pregen_check_op {
                         return some(0)
                     }
+                    let commit_failed = gs.pregen_commit_failed
+                    gs.pregen_commit_failed = false
+                    if not r.ok {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen verify query failed: {r.error}") {}
+                    }
                     var present = LinkedMap<i64, bool>()
-                    if r.ok {
+                    if r.ok and not commit_failed {
                         for row in r.rows {
                             if row.len() >= 2 {
                                 if let (SqlValue.Int(cx), SqlValue.Int(cz)) = (row[0].copy(), row[1].copy()) {
@@ -571,17 +616,18 @@ impl Part for SqlBridge {
                         }
                     }
                     var missing = List<i64>()
-                    var cz = gs.pregen_win_z0
-                    while cz <= gs.pregen_win_z1 {
-                        var cx = gs.pregen_win_x0
-                        while cx <= gs.pregen_win_x1 {
+                    // Iterate in (cx, cz) PK order so retries insert sequentially into the B-tree.
+                    var cx = gs.pregen_win_x0
+                    while cx <= gs.pregen_win_x1 {
+                        var cz = gs.pregen_win_z0
+                        while cz <= gs.pregen_win_z1 {
                             let packed = pack_position(cx, cz)
                             if not present.contains(packed) {
                                 missing.push(packed)
                             }
-                            cx += 1
+                            cz += 1
                         }
-                        cz += 1
+                        cx += 1
                     }
                     if missing.is_empty() {
                         clear_pregen_scan(ctx)
@@ -589,12 +635,13 @@ impl Part for SqlBridge {
                         gs.pregen_tile_missed = 0i64
                         gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
                         gs.pregen_sql_ticks = 0
-                    } else if gs.pregen_scan_attempts < 3 {
+                    } else if gs.pregen_scan_attempts < PREGEN_MAX_RETRIES {
                         gs.pregen_pending = missing
                         gs.pregen_scan_attempts += 1
                         gs.pregen_tile_phase = PREGEN_PHASE_ENCODING
                         gs.pregen_win_ticks = 0
                         gs.pregen_sql_ticks = 0
+                        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen retrying {gs.pregen_pending.len()} uncommitted chunks in [{gs.pregen_win_x0},{gs.pregen_win_z0}]..[{gs.pregen_win_x1},{gs.pregen_win_z1}] (attempt {gs.pregen_scan_attempts}/{PREGEN_MAX_RETRIES})") {}
                     } else {
                         clear_pregen_scan(ctx)
                         gs.pregen_pending.clear()
@@ -603,7 +650,7 @@ impl Part for SqlBridge {
                         gs.pregen_chunks_missed += missed_n
                         gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
                         gs.pregen_sql_ticks = 0
-                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen tile [{gs.pregen_win_x0},{gs.pregen_win_z0}]..[{gs.pregen_win_x1},{gs.pregen_win_z1}] still missing {missed_n} chunks after 3 scan attempts") {}
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen tile [{gs.pregen_win_x0},{gs.pregen_win_z0}]..[{gs.pregen_win_x1},{gs.pregen_win_z1}] still missing {missed_n} chunks after {PREGEN_MAX_RETRIES} attempts") {}
                     }
                     if let err(_) = gs.put(ctx) {}
                 }
@@ -721,8 +768,9 @@ impl Part for PregenScanBridge {
                 batch_raw_len.push(raw_len)
                 batch_codec.push(i64(codec))
                 batch_payload.push(payload)
-                // Flush every 24 rows so each SQLite INSERT stays small (< 5 ms, far below 500 ms statement timeout).
-                if batch_cx.len() >= 24 {
+                // Flush every 8 rows (~50 KB) so each SQLite INSERT stays fast (< 5 ms) even on a 750 MB r=156 DB,
+                // well below Calcite's 500 ms SQLite progress timeout.
+                if batch_cx.len() >= 8 {
                     if let err(err_sql) = cache_v20_batch_sql(ctx, req.dim.copy(), now_sec, batch_cx, batch_cz, batch_raw_len, batch_codec, batch_payload) {
                         if err_sql.code != STATUS_BUDGET_EXCEEDED and err_sql.code != STATUS_DENIED {
                             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen batch cache write failed code={err_sql.code}") {}
@@ -864,7 +912,7 @@ fn cache_v20_column_sql(ctx: RegionCtx, dim: String, cx: i32, cz: i32, ts: i64, 
     )
 }
 
-fn encode_and_cache_loaded_chunk(ctx: RegionCtx, world: World, dim: String, cx: i32, cz: i32, ts: i64) -> List<u8>? ! AbiError {
+fn encode_and_cache_loaded_chunk(ctx: RegionCtx, world: World, dim: String, cx: i32, cz: i32, ts: i64) -> (u8, List<u8>)? ! AbiError {
     let chunk = match ctx.chunk_at(world, cx, cz) {
         ok(c) => c,
         err(_) => return none,
@@ -876,8 +924,23 @@ fn encode_and_cache_loaded_chunk(ctx: RegionCtx, world: World, dim: String, cx: 
         err(_) => return none,
     }
     let v20 = v20_opt else return none
-    if let err(_) = cache_v20_column_sql(ctx, dim, cx, cz, ts, v20.copy()) {}
-    return some(v20)
+    let raw_len = i64.wrap(v20.len())
+    let (codec, payload) = compress_v20_for_store(v20)
+    if let err(_) = sql(
+        ctx,
+        String("INSERT INTO lod_columns(dim, cx, cz, ts, raw_len, codec, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(dim, cx, cz) DO UPDATE SET ts=excluded.ts, raw_len=excluded.raw_len, codec=excluded.codec, payload=excluded.payload"),
+        [
+            SqlValue.Text(dim.copy()),
+            SqlValue.Int(i64(cx)),
+            SqlValue.Int(i64(cz)),
+            SqlValue.Int(ts),
+            SqlValue.Int(raw_len),
+            SqlValue.Int(i64(codec)),
+            SqlValue.Blob(payload.copy()),
+        ],
+        SQL_CB_UPSERT,
+    ) {}
+    return some((codec, payload))
 }
 
 // ---- Session Config Push Helper ---------------------------------------------
@@ -1030,7 +1093,6 @@ fn handle_net_payload(ctx: RegionCtx, m: NetPayloadMsg) ! AbiError {
             return
         }
         let ok(req) = decode_batch_chunk_request(m.payload) else return
-        let ok(conn) = ctx.player_connection(p) else return
         let ok(loc) = ctx.player_location(p) else return
         let world = World { raw: loc.world }
         let ok(dim) = ctx.world_name(world) else return
@@ -1041,13 +1103,28 @@ fn handle_net_payload(ctx: RegionCtx, m: NetPayloadMsg) ! AbiError {
         let player_cx = i32.wrap(i64.saturate(loc.x)) >> 4
         let player_cz = i32.wrap(i64.saturate(loc.z)) >> 4
         let max_range = lod_dist + 32
-        let now_sec = (try ctx.server_now_millis()) / 1000i64
-        let allow_zstd = cfg.zstd_columns and ((ps.capabilities & CAPABILITY_ZSTD_COLUMNS) != 0)
+        let now_ms = try ctx.server_now_millis()
         let col_budget = usize.wrap(cfg.max_columns_per_batch_per_player.max(1).min(128))
 
-        var mem_sent: usize = 0
-        var need_sql_pos = List<i64>()
-        var need_sql_ts = List<i64>()
+        if ps.queued_lookup_dim != dim {
+            ps.queued_lookup_dim = dim.copy()
+            ps.queued_lookup_pos.clear()
+            ps.queued_lookup_ts.clear()
+        }
+
+        // Deduplicate against already in-flight and queued positions so greedy/retrying
+        // clients never pile up redundant SQLite blob lookups or inline NBT encodes.
+        var queued_set = LinkedMap<i64, bool>()
+        for pending in ps.pending_lookups {
+            if pending.dimension == dim {
+                for pos in pending.positions {
+                    queued_set.insert(pos, true)
+                }
+            }
+        }
+        for pos in ps.queued_lookup_pos {
+            queued_set.insert(pos, true)
+        }
 
         for i in 0..req.packed_positions.len() {
             let packed = req.packed_positions[i]
@@ -1057,66 +1134,86 @@ fn handle_net_payload(ctx: RegionCtx, m: NetPayloadMsg) ! AbiError {
             if chebyshev_distance(cx, cz, player_cx, player_cz) > max_range {
                 continue
             }
-            if mem_sent < col_budget {
-                if let v20 = try encode_and_cache_loaded_chunk(ctx, world, dim.copy(), cx, cz, now_sec) {
-                    if client_ts > 0i64 and client_ts >= now_sec {
-                        need_sql_pos.push(packed)
-                        need_sql_ts.push(client_ts)
-                    } else {
-                        let (codec, body) = compress_v20_for_store(v20)
-                        if let ok((wire_codec, wire_body)) = prepare_for_client(codec, body, allow_zstd) {
-                            if let ok(pkt) = encode_voxel_column_framed(cx, cz, dim.copy(), now_sec, COLUMN_SOURCE_IN_MEMORY, wire_codec, wire_body) {
-                                if let ok = ctx.custom_payload_send(conn, String(CHANNEL_VOXEL_COLUMN), pkt.copy()) {
-                                    ps.cols_sent_mem += 1
-                                    ps.bytes_sent += i64.wrap(pkt.len())
-                                    mem_sent += 1
-                                }
-                            }
-                        }
-                    }
-                    continue
-                }
-            }
-            if need_sql_pos.len() < SQL_LOOKUP_BATCH_LIMIT {
-                need_sql_pos.push(packed)
-                need_sql_ts.push(client_ts)
+            if not queued_set.contains(packed) and ps.queued_lookup_pos.len() < SQL_LOOKUP_QUEUE_CAP {
+                ps.queued_lookup_pos.push(packed)
+                ps.queued_lookup_ts.push(client_ts)
+                queued_set.insert(packed, true)
             }
         }
 
-        if not need_sql_pos.is_empty() and ps.pending_lookups.len() < 16 {
-            var sql_str = String("SELECT cx, cz, ts, codec, payload FROM lod_columns WHERE dim = ?1 AND (")
-            var params = List<SqlValue>()
-            params.push(SqlValue.Text(dim.copy()))
-            for i in 0..need_sql_pos.len() {
-                if i > 0 {
-                    sql_str.push_str(" OR ")
-                }
-                let p_x = i * 2 + 2
-                let p_z = i * 2 + 3
-                sql_str.push_str("(cx = ?{p_x} AND cz = ?{p_z})")
-                params.push(SqlValue.Int(i64(unpack_x(need_sql_pos[i]))))
-                params.push(SqlValue.Int(i64(unpack_z(need_sql_pos[i]))))
-            }
-            sql_str.push_str(")")
-
-            if let ok(op) = sql(ctx, sql_str, params, SQL_CB_LOOKUP_BATCH) {
-                ps.pending_lookups.push(PendingLookup {
-                    op: op.raw,
-                    player: p.raw,
-                    dimension: dim,
-                    positions: need_sql_pos,
-                    client_timestamps: need_sql_ts,
-                })
-            }
-        }
-
+        dispatch_next_player_lookup(ctx, p, mut ps, col_budget, now_ms)
         try ps.put(ctx, p)
     }
 }
 
 // ---- SQLite Lookup & Region Summary Callbacks (RegionCtx) -------------------
 
-fn find_player_with_lookup(ctx: RegionCtx, op_raw: u64) -> (Player, PendingLookup)? ! AbiError {
+fn dispatch_next_player_lookup(ctx: RegionCtx, p: Player, ps: mut PlayerState, col_budget: usize, now_ms: i64) {
+    if not ps.pending_lookups.is_empty() {
+        // Evict stale in-flight entries (>10s) so a cross-region callback drop can never stall a client.
+        var kept = List<PendingLookup>()
+        for item in ps.pending_lookups {
+            if item.issued_ms == 0i64 or (now_ms - item.issued_ms) < 10000i64 {
+                kept.push(item.copy())
+            }
+        }
+        ps.pending_lookups = kept
+    }
+    if not ps.pending_lookups.is_empty() or ps.queued_lookup_pos.is_empty() or ps.queued_lookup_dim.is_empty() {
+        return
+    }
+    let batch_max = SQL_LOOKUP_QUERY_SIZE.min(col_budget.max(1))
+    let take = ps.queued_lookup_pos.len().min(batch_max)
+    var batch_pos = List<i64>()
+    var batch_ts = List<i64>()
+    batch_pos.reserve(take)
+    batch_ts.reserve(take)
+    for i in 0..take {
+        batch_pos.push(ps.queued_lookup_pos[i])
+        batch_ts.push(ps.queued_lookup_ts[i])
+    }
+
+    var sql_str = String("SELECT cx, cz, ts, codec, payload FROM lod_columns WHERE dim = ?1 AND (")
+    var params = List<SqlValue>()
+    params.push(SqlValue.Text(ps.queued_lookup_dim.copy()))
+    for i in 0..take {
+        if i > 0 {
+            sql_str.push_str(" OR ")
+        }
+        let p_x = i * 2 + 2
+        let p_z = i * 2 + 3
+        sql_str.push_str("(cx = ?{p_x} AND cz = ?{p_z})")
+        params.push(SqlValue.Int(i64(unpack_x(batch_pos[i]))))
+        params.push(SqlValue.Int(i64(unpack_z(batch_pos[i]))))
+    }
+    sql_str.push_str(")")
+
+    if let ok(op) = sql(ctx, sql_str, params, SQL_CB_LOOKUP_BATCH) {
+        var rest_pos = List<i64>()
+        var rest_ts = List<i64>()
+        if take < ps.queued_lookup_pos.len() {
+            let rem = ps.queued_lookup_pos.len() - take
+            rest_pos.reserve(rem)
+            rest_ts.reserve(rem)
+            for i in take..ps.queued_lookup_pos.len() {
+                rest_pos.push(ps.queued_lookup_pos[i])
+                rest_ts.push(ps.queued_lookup_ts[i])
+            }
+        }
+        ps.queued_lookup_pos = rest_pos
+        ps.queued_lookup_ts = rest_ts
+        ps.pending_lookups.push(PendingLookup {
+            op: op.raw,
+            player: p.raw,
+            dimension: ps.queued_lookup_dim.copy(),
+            positions: batch_pos,
+            client_timestamps: batch_ts,
+            issued_ms: now_ms,
+        })
+    }
+}
+
+fn find_player_with_lookup(ctx: RegionCtx, op_raw: u64) -> (Player, PlayerState, PendingLookup)? ! AbiError {
     for info in try ctx.server_players() {
         let p = Player { raw: info.player }
         var ps = match PlayerState.of(ctx, p) {
@@ -1126,8 +1223,7 @@ fn find_player_with_lookup(ctx: RegionCtx, op_raw: u64) -> (Player, PendingLooku
         for i in 0..ps.pending_lookups.len() {
             if ps.pending_lookups[i].op == op_raw {
                 let item = ps.pending_lookups.remove(i)
-                try ps.put(ctx, p)
-                return some((p, item))
+                return some((p, ps, item))
             }
         }
     }
@@ -1135,33 +1231,33 @@ fn find_player_with_lookup(ctx: RegionCtx, op_raw: u64) -> (Player, PendingLooku
 }
 
 fn finish_sql_lookup_batch(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError {
-    let (p, req) = (try find_player_with_lookup(ctx, op.raw)) else return
-    if not r.ok {
-        return
-    }
+    let (p, ps_val, req) = (try find_player_with_lookup(ctx, op.raw)) else return
+    var ps = ps_val
     let cfg = try Config.get(ctx)
-    var ps = try PlayerState.of(ctx, p)
-    if not ps.registered {
+    let col_budget = usize.wrap(cfg.max_columns_per_batch_per_player.max(1).min(128))
+    let now_ms = try ctx.server_now_millis()
+    if not r.ok or not ps.registered {
+        if ps.registered {
+            dispatch_next_player_lookup(ctx, p, mut ps, col_budget, now_ms)
+        }
+        try ps.put(ctx, p)
         return
     }
-    let ok(conn) = ctx.player_connection(p) else return
+    let ok(conn) = ctx.player_connection(p) else {
+        try ps.put(ctx, p)
+        return
+    }
     let allow_zstd = cfg.zstd_columns and ((ps.capabilities & CAPABILITY_ZSTD_COLUMNS) != 0)
-    let col_budget = usize.wrap(cfg.max_columns_per_batch_per_player.max(1).min(128))
+    let now_sec = now_ms / 1000i64
 
-    var found_ts = LinkedMap<i64, i64>()
-    var found_codec = LinkedMap<i64, u8>()
-    var found_blob = LinkedMap<i64, List<u8>>()
-    for row in r.rows {
-        if row.len() < 5 { continue }
-        let SqlValue.Int(cx_i64) = row[0] else continue
-        let SqlValue.Int(cz_i64) = row[1] else continue
-        let SqlValue.Int(ts) = row[2] else continue
-        let SqlValue.Int(cod_i64) = row[3] else continue
-        let SqlValue.Blob(blob) = row[4] else continue
+    // Index matched SQLite rows by packed position without copying blobs into an intermediate map.
+    var found_row = LinkedMap<i64, usize>()
+    for row_idx in 0..r.rows.len() {
+        if r.rows[row_idx].len() < 5 { continue }
+        let SqlValue.Int(cx_i64) = r.rows[row_idx][0] else continue
+        let SqlValue.Int(cz_i64) = r.rows[row_idx][1] else continue
         let packed = pack_position(i32.wrap(cx_i64), i32.wrap(cz_i64))
-        found_ts.insert(packed, ts)
-        found_codec.insert(packed, u8.wrap(cod_i64))
-        found_blob.insert(packed, blob.copy())
+        found_row.insert(packed, row_idx)
     }
 
     var resp_types = List<u8>()
@@ -1169,8 +1265,15 @@ fn finish_sql_lookup_batch(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError 
     var stamp_positions = List<i64>()
     var stamp_seconds = List<i64>()
     var sent_cols: usize = 0
+    var fallback_mem_encodes: usize = 0
+    var cache_cx = List<i32>()
+    var cache_cz = List<i32>()
+    var cache_raw_len = List<i64>()
+    var cache_codec = List<i64>()
+    var cache_payload = List<List<u8>>()
     var gen_queued: i32 = 0
     let gen_limit = cfg.max_gen_tickets_per_batch.max(0).min(16)
+    let (min_sy, max_sy) = section_y_bounds_for(req.dimension.copy())
     let world_opt: World? = match ctx.world_by_name(req.dimension.copy()) {
         ok(w) => some(w),
         err(_) => none,
@@ -1179,7 +1282,10 @@ fn finish_sql_lookup_batch(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError 
     for i in 0..req.positions.len() {
         let packed = req.positions[i]
         let client_ts = req.client_timestamps[i]
-        if let ts = found_ts.find(packed) {
+        if let row_idx = found_row.find(packed) {
+            let SqlValue.Int(ts) = r.rows[row_idx][2] else continue
+            let SqlValue.Int(cod_i64) = r.rows[row_idx][3] else continue
+            let SqlValue.Blob(blob) = r.rows[row_idx][4] else continue
             if client_ts > 0i64 and client_ts >= ts {
                 resp_types.push(RESPONSE_UP_TO_DATE)
                 resp_positions.push(packed)
@@ -1189,52 +1295,88 @@ fn finish_sql_lookup_batch(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError 
                     stamp_seconds.push(ts)
                 }
             } else if sent_cols < col_budget {
-                let cod = found_codec.get(packed) ?? 0u8
-                if let blob = found_blob.find(packed) {
-                    if let ok((wire_cod, wire_body)) = prepare_for_client(cod, blob.copy(), allow_zstd) {
-                        if let ok(pkt) = encode_voxel_column_framed(
-                            unpack_x(packed),
-                            unpack_z(packed),
-                            req.dimension.copy(),
-                            ts,
-                            COLUMN_SOURCE_STORE,
-                            wire_cod,
-                            wire_body,
-                        ) {
-                            if let ok = ctx.custom_payload_send(conn, String(CHANNEL_VOXEL_COLUMN), pkt.copy()) {
-                                ps.cols_sent_store += 1
-                                ps.bytes_sent += i64.wrap(pkt.len())
-                                sent_cols += 1
-                            }
+                let cod = u8.wrap(cod_i64)
+                if let ok((wire_cod, wire_body)) = prepare_for_client(cod, blob.copy(), allow_zstd) {
+                    if let ok(pkt) = encode_voxel_column_framed(
+                        unpack_x(packed),
+                        unpack_z(packed),
+                        req.dimension.copy(),
+                        ts,
+                        COLUMN_SOURCE_STORE,
+                        wire_cod,
+                        wire_body,
+                    ) {
+                        if let ok = ctx.custom_payload_send(conn, String(CHANNEL_VOXEL_COLUMN), pkt.copy()) {
+                            ps.cols_sent_store += 1
+                            ps.bytes_sent += i64.wrap(pkt.len())
+                            sent_cols += 1
                         }
                     }
                 }
             }
         } else {
-            if cfg.generation_enabled and gen_queued < gen_limit {
+            // If the chunk wasn't in SQLite yet but is already loaded in memory, encode at most
+            // FALLBACK_MEM_ENCODE_CAP per callback and batch all cache writes into ONE SQL INSERT.
+            var handled_mem = false
+            if fallback_mem_encodes < FALLBACK_MEM_ENCODE_CAP and sent_cols < col_budget {
                 if let world = world_opt {
-                    let bx = unpack_x(packed) * 16
-                    let bz = unpack_z(packed) * 16
-                    match ctx.terrain_request(world, bx, bz) {
-                        ok => {
-                            gen_queued += 1
-                            ps.gen_requested += 1
-                        },
-                        err(e) => {
-                            if e.code == STATUS_BUDGET_EXCEEDED {
-                                gen_queued = gen_limit
+                    let cx = unpack_x(packed)
+                    let cz = unpack_z(packed)
+                    if let ok(chunk) = ctx.chunk_at(world, cx, cz) {
+                        if let ok(some(raw_nbt)) = read_chunk_nbt_bytes(ctx, chunk) {
+                            if let ok(some(v20)) = transcode_chunk_nbt_to_v20(raw_nbt, min_sy, max_sy) {
+                                fallback_mem_encodes += 1
+                                let raw_len = i64.wrap(v20.len())
+                                let (codec, body) = compress_v20_for_store(v20)
+                                cache_cx.push(cx)
+                                cache_cz.push(cz)
+                                cache_raw_len.push(raw_len)
+                                cache_codec.push(i64(codec))
+                                cache_payload.push(body.copy())
+                                if let ok((wire_cod, wire_body)) = prepare_for_client(codec, body, allow_zstd) {
+                                    if let ok(pkt) = encode_voxel_column_framed(cx, cz, req.dimension.copy(), now_sec, COLUMN_SOURCE_IN_MEMORY, wire_cod, wire_body) {
+                                        if let ok = ctx.custom_payload_send(conn, String(CHANNEL_VOXEL_COLUMN), pkt.copy()) {
+                                            ps.cols_sent_mem += 1
+                                            ps.bytes_sent += i64.wrap(pkt.len())
+                                            sent_cols += 1
+                                            handled_mem = true
+                                        }
+                                    }
+                                }
                             }
-                        },
+                        }
                     }
                 }
-            } else if not cfg.generation_enabled {
-                resp_types.push(RESPONSE_NOT_GENERATED)
-                resp_positions.push(packed)
-                ps.not_gen_sent += 1
+            }
+            if not handled_mem {
+                if cfg.generation_enabled and gen_queued < gen_limit {
+                    if let world = world_opt {
+                        let bx = unpack_x(packed) * 16
+                        let bz = unpack_z(packed) * 16
+                        match ctx.terrain_request(world, bx, bz) {
+                            ok => {
+                                gen_queued += 1
+                                ps.gen_requested += 1
+                            },
+                            err(e) => {
+                                if e.code == STATUS_BUDGET_EXCEEDED {
+                                    gen_queued = gen_limit
+                                }
+                            },
+                        }
+                    }
+                } else if not cfg.generation_enabled {
+                    resp_types.push(RESPONSE_NOT_GENERATED)
+                    resp_positions.push(packed)
+                    ps.not_gen_sent += 1
+                }
             }
         }
     }
 
+    if not cache_cx.is_empty() {
+        if let err(_) = cache_v20_batch_sql(ctx, req.dimension.copy(), now_sec, cache_cx, cache_cz, cache_raw_len, cache_codec, cache_payload) {}
+    }
     if not resp_types.is_empty() {
         let batch_pkt = encode_batch_response(resp_types, resp_positions)
         if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_BATCH_RESPONSE), batch_pkt) {}
@@ -1244,6 +1386,7 @@ fn finish_sql_lookup_batch(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiError 
             if let err(_) = ctx.custom_payload_send(conn, String(CHANNEL_COL_STAMPS), stamps_pkt) {}
         }
     }
+    dispatch_next_player_lookup(ctx, p, mut ps, col_budget, now_ms)
     try ps.put(ctx, p)
 }
 
@@ -1309,6 +1452,14 @@ fn finish_sql_region_summary(ctx: RegionCtx, op: AsyncOp, r: IoResult) ! AbiErro
 
 @on("chunk_load", priority: Priority.Observe)
 pub fn on_chunk_load(ctx: RegionCtx, e: Event) ! AbiError {
+    // Only auto-cache freshly generated chunks here. Chunks loaded from disk (generated == 0)
+    // are already in SQLite on pregenerated worlds (and otherwise cached on-demand on SQLite
+    // miss in finish_sql_lookup_batch). Skipping disk-loaded chunks prevents 8+ flying players
+    // at view-distance=20 from flooding SQLite's 256-op in-flight cap or tick budget.
+    let is_generated = (e.get<i8>("generated") ?? 0i8) != 0i8
+    if not is_generated {
+        return
+    }
     // While /lsslod pregen runs its paced EVENT_TICK_END pipeline, skip eager chunk_load encoding
     // so large forceload windows (e.g. 11x11 = 121 chunks) never burst past the 25 ms tick budget.
     if let ok(active_flag) = ctx.data_read(DATA_OWNER_GLOBAL, 0u64, LIFETIME_SESSION, String(PREGEN_ACTIVE_KEY)) {
@@ -1417,6 +1568,10 @@ pub fn on_world_change(ctx: RegionCtx, e: Event) ! AbiError {
     var ps = try PlayerState.of(ctx, p)
     if ps.handshook {
         ps.far_roster_sent_epoch = 0
+        ps.pending_lookups.clear()
+        ps.queued_lookup_dim = String("")
+        ps.queued_lookup_pos.clear()
+        ps.queued_lookup_ts.clear()
         try send_session_config_to_player(ctx, p, mut ps, cfg)
         try ps.put(ctx, p)
     }
@@ -1428,6 +1583,9 @@ pub fn on_player_quit(ctx: RegionCtx, e: Event) ! AbiError {
     var ps = try PlayerState.of(ctx, p)
     ps.registered = false
     ps.pending_lookups.clear()
+    ps.queued_lookup_dim = String("")
+    ps.queued_lookup_pos.clear()
+    ps.queued_lookup_ts.clear()
     ps.pending_summaries.clear()
     try ps.put(ctx, p)
 }
@@ -1803,13 +1961,17 @@ fn begin_pregen_tx(ctx: GlobalCtx, gs: mut GlobalState) {
     }
 }
 
-fn commit_pregen_tx(ctx: GlobalCtx, gs: mut GlobalState) {
+fn commit_pregen_tx(ctx: GlobalCtx, gs: mut GlobalState) -> bool {
     if not gs.pregen_tx_open {
-        return
+        return true
     }
-    if let err(_) = sql(ctx, String("COMMIT"), [], SQL_CB_UPSERT) {}
-    gs.pregen_tx_open = false
-    gs.pregen_tx_tiles = 0
+    gs.pregen_commit_failed = false
+    if let ok(_) = sql(ctx, String("COMMIT"), [], SQL_CB_PREGEN_COMMIT) {
+        gs.pregen_tx_open = false
+        gs.pregen_tx_tiles = 0
+        return true
+    }
+    return false
 }
 
 fn pop_next_pregen_tile(gs: mut GlobalState) -> (i32, i32, i32, i32)? {
@@ -1849,14 +2011,15 @@ fn ensure_pregen_prefetch(ctx: GlobalCtx, gs: mut GlobalState) {
 
 fn fill_pregen_pending_from_active(gs: mut GlobalState) {
     gs.pregen_pending.clear()
-    var cz = gs.pregen_win_z0
-    while cz <= gs.pregen_win_z1 {
-        var cx = gs.pregen_win_x0
-        while cx <= gs.pregen_win_x1 {
+    // Iterate cx outer, cz inner to match PRIMARY KEY (dim, cx, cz) for sequential B-tree leaf writes.
+    var cx = gs.pregen_win_x0
+    while cx <= gs.pregen_win_x1 {
+        var cz = gs.pregen_win_z0
+        while cz <= gs.pregen_win_z1 {
             gs.pregen_pending.push(pack_position(cx, cz))
-            cx += 1
+            cz += 1
         }
-        cz += 1
+        cx += 1
     }
 }
 
@@ -1917,7 +2080,7 @@ fn pregen_window_ready(ctx: GlobalCtx, world: World, x0: i32, z0: i32, x1: i32, 
     return true
 }
 
-fn queue_pregen_tile_check(ctx: GlobalCtx, gs: mut GlobalState) {
+fn queue_pregen_tile_check(ctx: GlobalCtx, gs: mut GlobalState) -> bool {
     if let ok(op) = sql(
         ctx,
         String("SELECT cx, cz FROM lod_columns WHERE dim = ?1 AND cx >= ?2 AND cx <= ?3 AND cz >= ?4 AND cz <= ?5"),
@@ -1933,9 +2096,9 @@ fn queue_pregen_tile_check(ctx: GlobalCtx, gs: mut GlobalState) {
         gs.pregen_check_op = op.raw
         gs.pregen_tile_phase = PREGEN_PHASE_CHECKING
         gs.pregen_sql_ticks = 0
-    } else {
-        gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
+        return true
     }
+    return false
 }
 
 fn update_pregen_budget(ctx: GlobalCtx, cfg: Config, gs: mut GlobalState, now_ms: i64) -> i32 {
@@ -1987,7 +2150,8 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         clear_pregen_scan(ctx)
         set_pregen_active_flag(ctx, false)
         release_all_pregen_windows(ctx, mut gs)
-        commit_pregen_tx(ctx, mut gs)
+        _ = commit_pregen_tx(ctx, mut gs)
+        gs.pregen_commit_failed = false
         gs.pregen_active = false
         gs.pregen_waiting_sql = false
         gs.pregen_pending.clear()
@@ -2002,7 +2166,8 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
             clear_pregen_scan(ctx)
             set_pregen_active_flag(ctx, false)
             release_all_pregen_windows(ctx, mut gs)
-            commit_pregen_tx(ctx, mut gs)
+            _ = commit_pregen_tx(ctx, mut gs)
+            gs.pregen_commit_failed = false
             gs.pregen_active = false
             gs.pregen_waiting_sql = false
             gs.pregen_check_op = 0u64
@@ -2060,7 +2225,10 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
 
         if gs.pregen_tile_phase == PREGEN_PHASE_ENCODING {
             if not gs.pregen_pending.is_empty() {
-                _ = dispatch_pregen_scan_slice(ctx, mut gs, budget)
+                // On retry attempts (after a rolled-back tx or interrupted write), use smaller autocommitted
+                // batches (<= 8 rows/INSERT, <= 16 chunks/tick) so each commit is ~50 KB and never hits 500 ms.
+                let slice_budget = if gs.pregen_scan_attempts > 0 { budget.min(16) } else { budget }
+                _ = dispatch_pregen_scan_slice(ctx, mut gs, slice_budget)
                 try gs.put(ctx)
                 return
             }
@@ -2077,9 +2245,30 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
                 }
                 clear_pregen_scan(ctx)
             }
-            queue_pregen_tile_check(ctx, mut gs)
-            try gs.put(ctx)
-            return
+            // CRITICAL: COMMIT the window BEFORE verifying lod_columns and BEFORE releasing forceload!
+            // If any INSERT or COMMIT hit SQLite's 500 ms interrupt timeout and rolled back the transaction,
+            // the FIFO SELECT cx, cz immediately below sees the rolled-back rows as missing and retries
+            // the window while forceload is still held.
+            if not commit_pregen_tx(ctx, mut gs) or not queue_pregen_tile_check(ctx, mut gs) {
+                gs.pregen_sql_ticks += 1
+                if gs.pregen_sql_ticks < 200 {
+                    try gs.put(ctx)
+                    return
+                }
+                if gs.pregen_tx_open {
+                    if let err(_) = sql(ctx, String("ROLLBACK"), [], SQL_CB_NOOP) {}
+                    gs.pregen_tx_open = false
+                }
+                let tile_chunks = i64(gs.pregen_win_x1 - gs.pregen_win_x0 + 1) * i64(gs.pregen_win_z1 - gs.pregen_win_z0 + 1)
+                gs.pregen_tile_missed = tile_chunks
+                gs.pregen_chunks_missed += tile_chunks
+                gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
+                gs.pregen_sql_ticks = 0
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen tile [{gs.pregen_win_x0},{gs.pregen_win_z0}]..[{gs.pregen_win_x1},{gs.pregen_win_z1}] failed to enqueue SQL commit/check; counting {tile_chunks} chunks as missed") {}
+            } else {
+                try gs.put(ctx)
+                return
+            }
         }
 
         if gs.pregen_tile_phase == PREGEN_PHASE_CHECKING {
@@ -2088,12 +2277,16 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
                 try gs.put(ctx)
                 return
             }
-            // Safety valve after 20s if SQL callback was dropped
+            // Safety valve after 20s if SQL callback was dropped: count the window as missed, never as done!
+            let tile_chunks = i64(gs.pregen_win_x1 - gs.pregen_win_x0 + 1) * i64(gs.pregen_win_z1 - gs.pregen_win_z0 + 1)
+            gs.pregen_tile_missed = tile_chunks
+            gs.pregen_chunks_missed += tile_chunks
             gs.pregen_tile_phase = PREGEN_PHASE_VERIFIED
             gs.pregen_sql_ticks = 0
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen tile [{gs.pregen_win_x0},{gs.pregen_win_z0}]..[{gs.pregen_win_x1},{gs.pregen_win_z1}] SQL verification timed out; counting {tile_chunks} chunks as missed") {}
         }
 
-        // PREGEN_PHASE_VERIFIED: every chunk in this tile is verified in lod_columns (or retry cap hit).
+        // PREGEN_PHASE_VERIFIED: every chunk in this tile is durably committed & verified in lod_columns (or counted in missed).
         let tile_chunks = i64(gs.pregen_win_x1 - gs.pregen_win_x0 + 1) * i64(gs.pregen_win_z1 - gs.pregen_win_z0 + 1)
         let verified_chunks = (tile_chunks - gs.pregen_tile_missed).max(0i64)
         release_pregen_window(ctx, mut gs)
@@ -2102,13 +2295,7 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         gs.pregen_scan_attempts = 0
         gs.pregen_pending.clear()
         gs.pregen_tile_phase = PREGEN_PHASE_LOADING
-        gs.pregen_tx_tiles += 1
-
-        // Commit once per window (~225 chunks = ~1.5 MB, well below Calcite's 500 ms SQL timeout).
-        // The next window's FIFO tile-check SELECT naturally acts as the backpressure barrier.
-        if gs.pregen_tx_tiles >= PREGEN_TILES_PER_COMMIT {
-            commit_pregen_tx(ctx, mut gs)
-        }
+        gs.pregen_tx_tiles = 0
     }
 
     // Promote prefetched window if available, else open the next spiral window.
@@ -2129,7 +2316,8 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
             if let err(e) = forceload_add_box(ctx, gs.pregen_dim.copy(), x0, z0, x1, z1) {
                 clear_pregen_scan(ctx)
                 set_pregen_active_flag(ctx, false)
-                commit_pregen_tx(ctx, mut gs)
+                _ = commit_pregen_tx(ctx, mut gs)
+                gs.pregen_commit_failed = false
                 gs.pregen_active = false
                 try gs.put(ctx)
                 if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; console forceload failed (code={e.code}, grant `console` in capabilities.toml if require-trusted-plugins=true)") {}
@@ -2149,7 +2337,8 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
             // All tiles verified & released! Final commit + one-time COUNT(*) for diagnostics.
             clear_pregen_scan(ctx)
             set_pregen_active_flag(ctx, false)
-            commit_pregen_tx(ctx, mut gs)
+            _ = commit_pregen_tx(ctx, mut gs)
+            gs.pregen_commit_failed = false
             gs.pregen_active = false
             gs.pregen_waiting_sql = false
             gs.pregen_check_op = 0u64
@@ -2238,7 +2427,8 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
             clear_pregen_scan(ctx)
             set_pregen_active_flag(ctx, false)
             release_all_pregen_windows(ctx, mut gs)
-            commit_pregen_tx(ctx, mut gs)
+            _ = commit_pregen_tx(ctx, mut gs)
+            gs.pregen_commit_failed = false
             gs.pregen_active = false
             gs.pregen_waiting_sql = false
             gs.pregen_check_op = 0u64
@@ -2306,6 +2496,7 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
         gs.pregen_scan_attempts = 0
         gs.pregen_tx_open = false
         gs.pregen_tx_tiles = 0
+        gs.pregen_commit_failed = false
         gs.pregen_waiting_sql = false
         gs.pregen_check_op = 0u64
         gs.pregen_sql_ticks = 0

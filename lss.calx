@@ -1441,7 +1441,9 @@ pub struct Commands {}
 impl Part for Commands {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         let sub_arg = arg_spec("sub", "word", LinkedMap<String, Tag>(), false)
-        _ = try ctx.command_register(command_spec([String("lsslod"), String("vsslod")], [sub_arg], 0, "lss.admin", "global"))
+        for name in ["lsslod", "vsslod"] {
+            _ = try ctx.command_register(command_spec([String(name)], [sub_arg.copy()], 0, "lss.admin", "global"))
+        }
     }
 
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {

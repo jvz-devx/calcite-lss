@@ -79,9 +79,11 @@ far_players_cadence_ticks = 10
 far_players_send_spectators = false
 cache_on_chunk_load = true
 pregen_tile_size = 3
+pregen_window_size = 11
+pregen_chunks_per_tick = 25
 ```
 
-`/lsslod pregen <radius> [dim]` slides a non-overlapping `3x3`-chunk `forceload` window outward in spiral order, verifies every chunk in the tile has a row in `lod_columns` (directly scanning already-loaded chunks in their owning region on `EVENT_TICK_END`, e.g. around online players or after `/lsslod clearcache`), waits for a batched FIFO SQLite commit barrier before advancing, and immediately releases each window when done (and on `/lsslod pregen stop`).
+`/lsslod pregen <radius> [dim]` slides double-buffered `11x11`-chunk (`121`-chunk) `forceload` windows outward in spiral order, encodes chunks at an adaptive per-tick budget (default `25` chunks/tick when idle, automatically throttled when players are online or server ticks slow down) using batched multi-row SQLite `INSERT`s and periodic `COMMIT`s, verifies every chunk in the window has a row in `lod_columns` (including chunks already loaded around online players or after `/lsslod clearcache`), and immediately releases all `forceload` windows when done (and on `/lsslod pregen stop`).
 
 ## Building & Testing
 

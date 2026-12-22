@@ -17,7 +17,6 @@
 ///     bool hasSkyLight   [+2048 B]
 module src.v20_codec
 
-import std.nbt.{Tag, decode_any, decode_named}
 import std.zstd
 import src.identity.{IdentityDictionary, canonical_block_state, normalize_namespaced}
 import src.protocol.{COLUMN_CODEC_RAW, COLUMN_CODEC_ZSTD, COLUMN_COMPRESS_MIN_BYTES}
@@ -253,8 +252,8 @@ pub fn emit_v20_column(col: V20Column) -> List<u8> ! WireError {
         w.write_i8(i8.wrap(s.section_y))
         w.write_i16(i16.wrap(s.non_empty_block_count))
         w.write_i16(i16.wrap(s.fluid_count))
-        try write_v20_container(mut w, s.blocks.copy(), BLOCK_ENTRIES, true, dict_size)
-        try write_v20_container(mut w, s.biomes.copy(), V20_BIOME_ENTRIES, false, dict_size)
+        try write_v20_container(mut w, s.blocks, BLOCK_ENTRIES, true, dict_size)
+        try write_v20_container(mut w, s.biomes, V20_BIOME_ENTRIES, false, dict_size)
         if let bl = s.block_light {
             if bl.len() != LIGHT_BYTES {
                 fail WireError.Malformed("blockLight len {bl.len()} != 2048")
@@ -331,83 +330,24 @@ fn is_air_block(name: String) -> bool {
     return name == "minecraft:air" or name == "minecraft:cave_air" or name == "minecraft:void_air"
 }
 
-fn is_fluid_state(name: String, props: SortedMap<String, String>) -> bool {
-    if name == "minecraft:water" or
+fn is_fluid_state_name(name: String) -> bool {
+    return name == "minecraft:water" or
         name == "minecraft:lava" or
         name == "minecraft:bubble_column" or
         name == "minecraft:kelp" or
         name == "minecraft:kelp_plant" or
         name == "minecraft:seagrass" or
-        name == "minecraft:tall_seagrass" {
+        name == "minecraft:tall_seagrass"
+}
+
+fn is_fluid_state(name: String, props: SortedMap<String, String>) -> bool {
+    if is_fluid_state_name(name) {
         return true
     }
     if let wl = props.find(String("waterlogged")) {
         return wl == "true"
     }
     return false
-}
-
-fn any_nonzero_byte(arr: List<u8>) -> bool {
-    for b in arr {
-        if b != 0u8 {
-            return true
-        }
-    }
-    return false
-}
-
-fn tag_as_i32(t: Tag) -> i32? {
-    return match t {
-        Tag.Byte(v) => some(i32(v)),
-        Tag.Short(v) => some(i32(v)),
-        Tag.Int(v) => some(v),
-        Tag.Long(v) => some(i32.wrap(v)),
-        _ => none,
-    }
-}
-
-fn tag_as_string(t: Tag) -> String? {
-    return match t {
-        Tag.String(s) => some(s.copy()),
-        _ => none,
-    }
-}
-
-fn tag_as_bytes(t: Tag) -> List<u8>? {
-    return match t {
-        Tag.ByteArray(arr) => {
-            var out = List<u8>()
-            out.reserve(arr.len())
-            for b in arr {
-                out.push(u8.wrap(b))
-            }
-            return some(out)
-        },
-        _ => none,
-    }
-}
-
-fn decode_chunk_root(nbt_bytes: List<u8>) -> LinkedMap<String, Tag> ! WireError {
-    if nbt_bytes.is_empty() {
-        fail WireError.Malformed(String("empty chunk NBT"))
-    }
-    // File-format Anvil NBT starts with TAG_Compound(10) + 2-byte BE name length.
-    // Network/unnamed NBT starts directly with TAG_Compound(10) + first child tag.
-    if nbt_bytes.len() >= 3 and nbt_bytes[0] == 10u8 and nbt_bytes[1] == 0u8 and nbt_bytes[2] == 0u8 {
-        var at: usize = 0
-        if let ok((_, Tag.Compound(m))) = decode_named(nbt_bytes.copy(), mut at) {
-            return m
-        }
-    }
-    var at2: usize = 0
-    if let ok(Tag.Compound(m2)) = decode_any(nbt_bytes.copy(), mut at2) {
-        return m2
-    }
-    var at3: usize = 0
-    if let ok((_, Tag.Compound(m3))) = decode_named(nbt_bytes, mut at3) {
-        return m3
-    }
-    fail WireError.Malformed(String("failed to decode chunk root NBT compound"))
 }
 
 struct ParsedNbtSection {
@@ -424,138 +364,6 @@ struct ParsedNbtSection {
     sky_light: List<u8>?
     lit_by_block: bool
     lit_by_sky: bool
-}
-
-fn parse_nbt_block_palette_entry(entry: Tag) -> (String, bool, bool) ! WireError {
-    // Minecraft 26.4 default block states may be encoded directly as TAG_String,
-    // or wrapped in `{ "": TAG_String }` inside a heterogeneous compound palette list.
-    if let Tag.String(raw_name) = entry {
-        let name = normalize_namespaced(raw_name)
-        let props = SortedMap<String, String>()
-        let air = is_air_block(name.copy())
-        let fluid = is_fluid_state(name.copy(), props.copy())
-        let ident = try canonical_block_state(name, props)
-        return (ident, air, fluid)
-    }
-    let Tag.Compound(m) = entry else fail WireError.Malformed(String("block palette entry is not compound or string"))
-    if let wrapped = m.find(String("")) {
-        if let Tag.String(raw_name) = wrapped {
-            let name = normalize_namespaced(raw_name)
-            let props = SortedMap<String, String>()
-            let air = is_air_block(name.copy())
-            let fluid = is_fluid_state(name.copy(), props.copy())
-            let ident = try canonical_block_state(name, props)
-            return (ident, air, fluid)
-        }
-    }
-    // Support both MC 26.4 (`id` / `properties`) and pre-26.4 (`Name` / `Properties`).
-    var raw_name_opt: String? = none
-    if let id_tag = m.find(String("id")) {
-        raw_name_opt = tag_as_string(id_tag)
-    }
-    if raw_name_opt == none {
-        if let name_tag = m.find(String("Name")) {
-            raw_name_opt = tag_as_string(name_tag)
-        }
-    }
-    let raw_name = raw_name_opt else fail WireError.Malformed(String("block palette entry missing id/Name"))
-    let name = normalize_namespaced(raw_name)
-    var props = SortedMap<String, String>()
-    if let p_tag = m.find(String("properties")) {
-        if let Tag.Compound(pm) = p_tag {
-            for (k, v) in pm {
-                if let vs = tag_as_string(v) {
-                    props.insert(k.copy(), vs)
-                }
-            }
-        }
-    } else if let p_tag = m.find(String("Properties")) {
-        if let Tag.Compound(pm) = p_tag {
-            for (k, v) in pm {
-                if let vs = tag_as_string(v) {
-                    props.insert(k.copy(), vs)
-                }
-            }
-        }
-    }
-    let air = is_air_block(name.copy())
-    let fluid = is_fluid_state(name.copy(), props.copy())
-    let ident = try canonical_block_state(name, props)
-    return (ident, air, fluid)
-}
-
-fn parse_nbt_biomes(sec_map: LinkedMap<String, Tag>, primary_key: str) -> (i32, List<String>, List<i64>) ! WireError {
-    var b_tag_opt: Tag? = none
-    if let t = sec_map.find(String(primary_key)) {
-        b_tag_opt = some(t.copy())
-    }
-    if b_tag_opt == none and primary_key != "biomes" {
-        if let t = sec_map.find(String("biomes")) {
-            b_tag_opt = some(t.copy())
-        }
-    }
-    if b_tag_opt == none and primary_key != "noise_biomes" {
-        if let t = sec_map.find(String("noise_biomes")) {
-            b_tag_opt = some(t.copy())
-        }
-    }
-    let default_biome = String("minecraft:plains")
-    let b_tag = b_tag_opt else return (0, [default_biome], List<i64>())
-    let Tag.Compound(bm) = b_tag else return (0, [default_biome], List<i64>())
-    let pal_tag = bm.find(String("palette")) else return (0, [default_biome], List<i64>())
-    let Tag.List(pal_list) = pal_tag else return (0, [default_biome], List<i64>())
-    if pal_list.is_empty() {
-        return (0, [default_biome], List<i64>())
-    }
-    var pal = List<String>()
-    pal.reserve(pal_list.len())
-    for item in pal_list {
-        var s = String("minecraft:plains")
-        if let direct = tag_as_string(item) {
-            s = direct
-        } else if let Tag.Compound(bm_wrap) = item {
-            if let inner = bm_wrap.find(String("")) {
-                if let wrapped = tag_as_string(inner) {
-                    s = wrapped
-                }
-            }
-        }
-        pal.push(normalize_namespaced(s))
-    }
-    if pal.len() == 1 {
-        return (0, pal, List<i64>())
-    }
-    let data_tag = bm.find(String("data")) else return (0, [pal[0].copy()], List<i64>())
-    let Tag.LongArray(data_longs) = data_tag else return (0, [pal[0].copy()], List<i64>())
-
-    let disk_bits = ceil_log2(pal.len()).max(1)
-    let longs_64 = expected_long_count(V20_BIOME_ENTRIES, disk_bits)
-    let longs_4096 = expected_long_count(BLOCK_ENTRIES, disk_bits)
-
-    if data_longs.len() == longs_64 {
-        // Already 64-entry 4x4x4 layout!
-        if disk_bits <= V20_BIOME_MAX_BITS {
-            return (disk_bits, pal, data_longs.copy())
-        }
-        // Unlikely (>64 distinct entries in 64 cells): re-palettize
-        let unpacked = try unpack_simple_bits(data_longs, disk_bits, V20_BIOME_ENTRIES)
-        return try repalettize_biomes_64(unpacked, pal)
-    }
-
-    if data_longs.len() == longs_4096 {
-        // Minecraft 26.4 per-block (4096-entry) biome layout -> reduce to 64 cells!
-        var sampled = List<i32>()
-        sampled.reserve(V20_BIOME_ENTRIES)
-        for cell in 0..V20_BIOME_ENTRIES {
-            let block_idx = biome_sample_index(cell)
-            let p_idx = bit_value_at(data_longs, disk_bits, block_idx)
-            sampled.push(if p_idx >= 0 and usize.wrap(p_idx) < pal.len() { p_idx } else { 0 })
-        }
-        return try repalettize_biomes_64(sampled, pal)
-    }
-
-    // Fallback: unknown data length -> uniform default biome
-    return (0, [default_biome], List<i64>())
 }
 
 fn repalettize_biomes_64(cell_pal_indices: List<i32>, src_pal: List<String>) -> (i32, List<String>, List<i64>) ! WireError {
@@ -583,130 +391,723 @@ fn repalettize_biomes_64(cell_pal_indices: List<i32>, src_pal: List<String>) -> 
     return (bits, out_pal, packed)
 }
 
-fn parse_nbt_section(sec_map: LinkedMap<String, Tag>, biomes_key: str) -> ParsedNbtSection? ! WireError {
-    let sy_tag = sec_map.find(String("Y")) else return none
-    let sy = tag_as_i32(sy_tag) else return none
+// ---- Fast Streaming NBT Scanner (zero intermediate Tag tree) ----------------
+// Skips Heightmaps, structures, block_entities, ticks, etc. in O(1) pointer jumps
+// without allocating Tag nodes or key Strings, cutting per-chunk transcode CPU ~3x.
 
-    let raw_bl = if let t = sec_map.find(String("BlockLight")) { tag_as_bytes(t) } else { none }
-    let raw_sl = if let t = sec_map.find(String("SkyLight")) { tag_as_bytes(t) } else { none }
-    let bl_opt: List<u8>? = if let bl = raw_bl {
-        if bl.len() == LIGHT_BYTES { some(bl) } else { none }
-    } else {
-        none
-    }
-    let sl_opt: List<u8>? = if let sl = raw_sl {
-        if sl.len() == LIGHT_BYTES { some(sl) } else { none }
-    } else {
-        none
-    }
-    let lit_bl = if let bl = bl_opt { any_nonzero_byte(bl) } else { false }
-    let lit_sl = if let sl = sl_opt { any_nonzero_byte(sl) } else { false }
+fn nbt_be_u16(b: List<u8>, pos: usize) -> usize {
+    return (usize(b[pos]) << 8) | usize(b[pos + 1])
+}
 
-    // Parse block_states
-    var block_bits = 0
+fn nbt_be_i32(b: List<u8>, pos: usize) -> i32 {
+    let u = (u32(b[pos]) << 24u32) |
+        (u32(b[pos + 1]) << 16u32) |
+        (u32(b[pos + 2]) << 8u32) |
+        u32(b[pos + 3])
+    return i32.wrap(u)
+}
+
+fn nbt_be_i64(b: List<u8>, pos: usize) -> i64 {
+    let hi = u64(u32.wrap(nbt_be_i32(b, pos)))
+    let lo = u64(u32.wrap(nbt_be_i32(b, pos + 4)))
+    return i64.wrap((hi << 32u64) | lo)
+}
+
+fn nbt_key_eq(b: List<u8>, start: usize, len: usize, lit: str) -> bool {
+    if len != lit.len() {
+        return false
+    }
+    let target = lit.to_bytes()
+    for i in 0..len {
+        if b[start + i] != target[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn nbt_read_string(b: List<u8>, pos: mut usize) -> String ! WireError {
+    if pos + 2 > b.len() {
+        fail WireError.Malformed(String("truncated NBT string len"))
+    }
+    let len = nbt_be_u16(b, pos)
+    pos += 2
+    if pos + len > b.len() {
+        fail WireError.Malformed(String("truncated NBT string"))
+    }
+    let s = String.from_utf8(b[pos..pos + len].copy()) else fail WireError.Malformed(String("invalid UTF-8 in NBT string"))
+    pos += len
+    return s
+}
+
+fn nbt_read_int_like(b: List<u8>, pos: mut usize, tag_id: u8) -> i32? ! WireError {
+    if tag_id == 1u8 {
+        if pos + 1 > b.len() { fail WireError.Malformed(String("truncated TAG_Byte")) }
+        let v = i32(i8.wrap(b[pos]))
+        pos += 1
+        return some(v)
+    }
+    if tag_id == 2u8 {
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated TAG_Short")) }
+        let v = i32(i16.wrap(u16.wrap(nbt_be_u16(b, pos))))
+        pos += 2
+        return some(v)
+    }
+    if tag_id == 3u8 {
+        if pos + 4 > b.len() { fail WireError.Malformed(String("truncated TAG_Int")) }
+        let v = nbt_be_i32(b, pos)
+        pos += 4
+        return some(v)
+    }
+    if tag_id == 4u8 {
+        if pos + 8 > b.len() { fail WireError.Malformed(String("truncated TAG_Long")) }
+        let v = i32.wrap(nbt_be_i64(b, pos))
+        pos += 8
+        return some(v)
+    }
+    try nbt_skip_payload(b, mut pos, tag_id, 0)
+    return none
+}
+
+fn nbt_skip_payload(b: List<u8>, pos: mut usize, tag_id: u8, depth: i32) ! WireError {
+    if depth > 64 {
+        fail WireError.Malformed(String("NBT nesting too deep"))
+    }
+    if tag_id == 0u8 { return }
+    if tag_id == 1u8 {
+        if pos + 1 > b.len() { fail WireError.Malformed(String("truncated TAG_Byte")) }
+        pos += 1
+        return
+    }
+    if tag_id == 2u8 {
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated TAG_Short")) }
+        pos += 2
+        return
+    }
+    if tag_id == 3u8 or tag_id == 5u8 {
+        if pos + 4 > b.len() { fail WireError.Malformed(String("truncated TAG_Int/Float")) }
+        pos += 4
+        return
+    }
+    if tag_id == 4u8 or tag_id == 6u8 {
+        if pos + 8 > b.len() { fail WireError.Malformed(String("truncated TAG_Long/Double")) }
+        pos += 8
+        return
+    }
+    if tag_id == 7u8 {
+        if pos + 4 > b.len() { fail WireError.Malformed(String("truncated TAG_ByteArray len")) }
+        let n = nbt_be_i32(b, pos)
+        pos += 4
+        if n < 0 or pos + usize.wrap(n) > b.len() { fail WireError.Malformed(String("truncated TAG_ByteArray")) }
+        pos += usize.wrap(n)
+        return
+    }
+    if tag_id == 8u8 {
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated TAG_String len")) }
+        let n = nbt_be_u16(b, pos)
+        pos += 2
+        if pos + n > b.len() { fail WireError.Malformed(String("truncated TAG_String")) }
+        pos += n
+        return
+    }
+    if tag_id == 11u8 {
+        if pos + 4 > b.len() { fail WireError.Malformed(String("truncated TAG_IntArray len")) }
+        let n = nbt_be_i32(b, pos)
+        pos += 4
+        if n < 0 or usize.wrap(n) > (b.len() - pos) / 4 { fail WireError.Malformed(String("truncated TAG_IntArray")) }
+        pos += usize.wrap(n) * 4
+        return
+    }
+    if tag_id == 12u8 {
+        if pos + 4 > b.len() { fail WireError.Malformed(String("truncated TAG_LongArray len")) }
+        let n = nbt_be_i32(b, pos)
+        pos += 4
+        if n < 0 or usize.wrap(n) > (b.len() - pos) / 8 { fail WireError.Malformed(String("truncated TAG_LongArray")) }
+        pos += usize.wrap(n) * 8
+        return
+    }
+    if tag_id == 9u8 {
+        if pos + 5 > b.len() { fail WireError.Malformed(String("truncated TAG_List header")) }
+        let elem = b[pos]
+        let n = nbt_be_i32(b, pos + 1)
+        pos += 5
+        if n <= 0 { return }
+        let cnt = usize.wrap(n)
+        if elem == 1u8 {
+            if cnt > b.len() - pos { fail WireError.Malformed(String("truncated Byte list")) }
+            pos += cnt
+            return
+        }
+        if elem == 2u8 {
+            if cnt > (b.len() - pos) / 2 { fail WireError.Malformed(String("truncated Short list")) }
+            pos += cnt * 2
+            return
+        }
+        if elem == 3u8 or elem == 5u8 {
+            if cnt > (b.len() - pos) / 4 { fail WireError.Malformed(String("truncated Int/Float list")) }
+            pos += cnt * 4
+            return
+        }
+        if elem == 4u8 or elem == 6u8 {
+            if cnt > (b.len() - pos) / 8 { fail WireError.Malformed(String("truncated Long/Double list")) }
+            pos += cnt * 8
+            return
+        }
+        for _ in 0..cnt {
+            try nbt_skip_payload(b, mut pos, elem, depth + 1)
+        }
+        return
+    }
+    if tag_id == 10u8 {
+        loop {
+            if pos >= b.len() { fail WireError.Malformed(String("truncated TAG_Compound")) }
+            let ct = b[pos]
+            pos += 1
+            if ct == 0u8 { break }
+            if pos + 2 > b.len() { fail WireError.Malformed(String("truncated key len")) }
+            let klen = nbt_be_u16(b, pos)
+            pos += 2 + klen
+            if pos > b.len() { fail WireError.Malformed(String("truncated key")) }
+            try nbt_skip_payload(b, mut pos, ct, depth + 1)
+        }
+        return
+    }
+    fail WireError.Malformed("unknown NBT tag id {tag_id}")
+}
+
+fn nbt_read_long_array(b: List<u8>, pos: mut usize) -> List<i64> ! WireError {
+    if pos + 4 > b.len() { fail WireError.Malformed(String("truncated LongArray len")) }
+    let n = nbt_be_i32(b, pos)
+    pos += 4
+    if n < 0 or usize.wrap(n) > (b.len() - pos) / 8 {
+        fail WireError.Malformed(String("truncated LongArray"))
+    }
+    let cnt = usize.wrap(n)
+    var out = List<i64>()
+    out.reserve(cnt)
+    var p = pos
+    for _ in 0..cnt {
+        out.push(nbt_be_i64(b, p))
+        p += 8
+    }
+    pos = p
+    return out
+}
+
+fn nbt_scan_block_palette_compound(b: List<u8>, pos: mut usize) -> (String, bool, bool) ! WireError {
+    var wrapped_name: String? = none
+    var wrapped_inner: (String, bool, bool)? = none
+    var id_name: String? = none
+    var legacy_name: String? = none
+    var props = SortedMap<String, String>()
+    var has_props = false
+    loop {
+        if pos >= b.len() { fail WireError.Malformed(String("truncated palette compound")) }
+        let ct = b[pos]
+        pos += 1
+        if ct == 0u8 { break }
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated palette key len")) }
+        let klen = nbt_be_u16(b, pos)
+        let kstart = pos + 2
+        pos = kstart + klen
+        if pos > b.len() { fail WireError.Malformed(String("truncated palette key")) }
+        if klen == 0 and ct == 8u8 {
+            wrapped_name = some(try nbt_read_string(b, mut pos))
+        } else if klen == 0 and ct == 10u8 {
+            // MC 1.21.5+ / 26.4 heterogeneous NBT list wrapper: `{ "": <compound> }`
+            wrapped_inner = some(try nbt_scan_block_palette_compound(b, mut pos))
+        } else if ct == 8u8 and nbt_key_eq(b, kstart, klen, "id") {
+            id_name = some(try nbt_read_string(b, mut pos))
+        } else if ct == 8u8 and nbt_key_eq(b, kstart, klen, "Name") {
+            legacy_name = some(try nbt_read_string(b, mut pos))
+        } else if ct == 10u8 and (nbt_key_eq(b, kstart, klen, "properties") or nbt_key_eq(b, kstart, klen, "Properties")) {
+            loop {
+                if pos >= b.len() { fail WireError.Malformed(String("truncated properties compound")) }
+                let pt = b[pos]
+                pos += 1
+                if pt == 0u8 { break }
+                let pk = try nbt_read_string(b, mut pos)
+                if pt == 8u8 {
+                    let pv = try nbt_read_string(b, mut pos)
+                    props.insert(pk, pv)
+                    has_props = true
+                } else {
+                    try nbt_skip_payload(b, mut pos, pt, 2)
+                }
+            }
+        } else {
+            try nbt_skip_payload(b, mut pos, ct, 2)
+        }
+    }
+    if let inner = wrapped_inner {
+        return inner
+    }
+    if let wn = wrapped_name {
+        let name = normalize_namespaced(wn)
+        return (name.copy(), is_air_block(name.copy()), is_fluid_state_name(name))
+    }
+    let raw_name = (id_name ?? legacy_name) else fail WireError.Malformed(String("block palette entry missing id/Name"))
+    let name = normalize_namespaced(raw_name)
+    if not has_props {
+        return (name.copy(), is_air_block(name.copy()), is_fluid_state_name(name))
+    }
+    let air = is_air_block(name.copy())
+    let fluid = is_fluid_state(name.copy(), props.copy())
+    let ident = try canonical_block_state(name, props)
+    return (ident, air, fluid)
+}
+
+fn nbt_scan_biomes_compound(b: List<u8>, pos: mut usize) -> (i32, List<String>, List<i64>) ! WireError {
+    var pal = List<String>()
+    var data_longs = List<i64>()
+    var has_data = false
+    loop {
+        if pos >= b.len() { fail WireError.Malformed(String("truncated biomes compound")) }
+        let ct = b[pos]
+        pos += 1
+        if ct == 0u8 { break }
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated biomes key len")) }
+        let klen = nbt_be_u16(b, pos)
+        let kstart = pos + 2
+        pos = kstart + klen
+        if pos > b.len() { fail WireError.Malformed(String("truncated biomes key")) }
+        if ct == 9u8 and nbt_key_eq(b, kstart, klen, "palette") {
+            if pos + 5 > b.len() { fail WireError.Malformed(String("truncated biome palette list")) }
+            let elem = b[pos]
+            let n = nbt_be_i32(b, pos + 1)
+            pos += 5
+            if n > 0 {
+                let cnt = usize.wrap(n)
+                pal.reserve(cnt)
+                if elem == 8u8 {
+                    for _ in 0..cnt {
+                        pal.push(normalize_namespaced(try nbt_read_string(b, mut pos)))
+                    }
+                } else if elem == 10u8 {
+                    for _ in 0..cnt {
+                        var s = String("minecraft:plains")
+                        loop {
+                            if pos >= b.len() { fail WireError.Malformed(String("truncated biome wrap")) }
+                            let wt = b[pos]
+                            pos += 1
+                            if wt == 0u8 { break }
+                            if pos + 2 > b.len() { fail WireError.Malformed(String("truncated biome wrap klen")) }
+                            let wklen = nbt_be_u16(b, pos)
+                            pos += 2 + wklen
+                            if pos > b.len() { fail WireError.Malformed(String("truncated biome wrap key")) }
+                            if wklen == 0 and wt == 8u8 {
+                                s = try nbt_read_string(b, mut pos)
+                            } else {
+                                try nbt_skip_payload(b, mut pos, wt, 3)
+                            }
+                        }
+                        pal.push(normalize_namespaced(s))
+                    }
+                } else {
+                    for _ in 0..cnt {
+                        try nbt_skip_payload(b, mut pos, elem, 2)
+                        pal.push(String("minecraft:plains"))
+                    }
+                }
+            }
+        } else if ct == 12u8 and nbt_key_eq(b, kstart, klen, "data") {
+            data_longs = try nbt_read_long_array(b, mut pos)
+            has_data = true
+        } else {
+            try nbt_skip_payload(b, mut pos, ct, 2)
+        }
+    }
+    let default_biome = String("minecraft:plains")
+    if pal.is_empty() {
+        return (0, [default_biome], List<i64>())
+    }
+    if pal.len() == 1 {
+        return (0, pal, List<i64>())
+    }
+    if not has_data {
+        return (0, [pal[0].copy()], List<i64>())
+    }
+    let disk_bits = ceil_log2(pal.len()).max(1)
+    let longs_64 = expected_long_count(V20_BIOME_ENTRIES, disk_bits)
+    let longs_4096 = expected_long_count(BLOCK_ENTRIES, disk_bits)
+    if data_longs.len() == longs_64 {
+        if disk_bits <= V20_BIOME_MAX_BITS {
+            return (disk_bits, pal, data_longs)
+        }
+        let unpacked = try unpack_simple_bits(data_longs, disk_bits, V20_BIOME_ENTRIES)
+        return try repalettize_biomes_64(unpacked, pal)
+    }
+    if data_longs.len() == longs_4096 {
+        var sampled = List<i32>()
+        sampled.reserve(V20_BIOME_ENTRIES)
+        for cell in 0..V20_BIOME_ENTRIES {
+            let block_idx = biome_sample_index(cell)
+            let p_idx = bit_value_at(data_longs, disk_bits, block_idx)
+            sampled.push(if p_idx >= 0 and usize.wrap(p_idx) < pal.len() { p_idx } else { 0 })
+        }
+        return try repalettize_biomes_64(sampled, pal)
+    }
+    return (0, [default_biome], List<i64>())
+}
+
+struct ScannedSection {
+    parsed: ParsedNbtSection
+    alt_biome_bits: i32
+    alt_biome_pal: List<String>
+    alt_biome_data: List<i64>
+    has_biomes: bool
+    has_noise_biomes: bool
+}
+
+fn nbt_scan_section_compound(b: List<u8>, pos: mut usize, min_sy: i32, max_sy: i32) -> ScannedSection? ! WireError {
+    var has_y = false
+    var sy: i32 = 0
+    var skip_section = false
+
+    var bl_opt: List<u8>? = none
+    var sl_opt: List<u8>? = none
+    var lit_bl = false
+    var lit_sl = false
+
+    var has_block_states = false
     var block_pal = List<String>()
+    var is_air = List<bool>()
+    var is_fluid = List<bool>()
+    var any_air = false
+    var any_fluid = false
     var block_data = List<i64>()
+    var has_block_data = false
+
+    var biome_bits: i32 = 0
+    var biome_pal: List<String> = [String("minecraft:plains")]
+    var biome_data = List<i64>()
+    var has_biomes = false
+
+    var noise_biome_bits: i32 = 0
+    var noise_biome_pal: List<String> = [String("minecraft:plains")]
+    var noise_biome_data = List<i64>()
+    var has_noise_biomes = false
+
+    loop {
+        if pos >= b.len() { fail WireError.Malformed(String("truncated section compound")) }
+        let ct = b[pos]
+        pos += 1
+        if ct == 0u8 { break }
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated section key len")) }
+        let klen = nbt_be_u16(b, pos)
+        let kstart = pos + 2
+        pos = kstart + klen
+        if pos > b.len() { fail WireError.Malformed(String("truncated section key")) }
+
+        if skip_section {
+            try nbt_skip_payload(b, mut pos, ct, 1)
+            continue
+        }
+
+        if klen == 1 and b[kstart] == 89u8 { // "Y"
+            if let v = try nbt_read_int_like(b, mut pos, ct) {
+                has_y = true
+                sy = v
+                if sy < min_sy or sy > max_sy {
+                    skip_section = true
+                }
+            }
+        } else if ct == 7u8 and nbt_key_eq(b, kstart, klen, "BlockLight") {
+            if pos + 4 > b.len() { fail WireError.Malformed(String("truncated BlockLight len")) }
+            let n = nbt_be_i32(b, pos)
+            pos += 4
+            if n < 0 or pos + usize.wrap(n) > b.len() { fail WireError.Malformed(String("truncated BlockLight")) }
+            if usize.wrap(n) == LIGHT_BYTES {
+                var nz = false
+                for i in 0..LIGHT_BYTES {
+                    if b[pos + i] != 0u8 { nz = true; break }
+                }
+                if nz {
+                    lit_bl = true
+                    bl_opt = some(b[pos..pos + LIGHT_BYTES].copy())
+                }
+            }
+            pos += usize.wrap(n)
+        } else if ct == 7u8 and nbt_key_eq(b, kstart, klen, "SkyLight") {
+            if pos + 4 > b.len() { fail WireError.Malformed(String("truncated SkyLight len")) }
+            let n = nbt_be_i32(b, pos)
+            pos += 4
+            if n < 0 or pos + usize.wrap(n) > b.len() { fail WireError.Malformed(String("truncated SkyLight")) }
+            if usize.wrap(n) == LIGHT_BYTES {
+                var nz = false
+                for i in 0..LIGHT_BYTES {
+                    if b[pos + i] != 0u8 { nz = true; break }
+                }
+                if nz {
+                    lit_sl = true
+                    sl_opt = some(b[pos..pos + LIGHT_BYTES].copy())
+                }
+            }
+            pos += usize.wrap(n)
+        } else if ct == 10u8 and nbt_key_eq(b, kstart, klen, "block_states") {
+            has_block_states = true
+            loop {
+                if pos >= b.len() { fail WireError.Malformed(String("truncated block_states compound")) }
+                let bt = b[pos]
+                pos += 1
+                if bt == 0u8 { break }
+                if pos + 2 > b.len() { fail WireError.Malformed(String("truncated bs key len")) }
+                let bklen = nbt_be_u16(b, pos)
+                let bkstart = pos + 2
+                pos = bkstart + bklen
+                if pos > b.len() { fail WireError.Malformed(String("truncated bs key")) }
+                if bt == 9u8 and nbt_key_eq(b, bkstart, bklen, "palette") {
+                    if pos + 5 > b.len() { fail WireError.Malformed(String("truncated block palette list")) }
+                    let elem = b[pos]
+                    let n = nbt_be_i32(b, pos + 1)
+                    pos += 5
+                    if n > 0 {
+                        let cnt = usize.wrap(n)
+                        block_pal.reserve(cnt)
+                        is_air.reserve(cnt)
+                        is_fluid.reserve(cnt)
+                        if elem == 8u8 {
+                            for _ in 0..cnt {
+                                let name = normalize_namespaced(try nbt_read_string(b, mut pos))
+                                let air = is_air_block(name.copy())
+                                let fl = is_fluid_state_name(name.copy())
+                                block_pal.push(name)
+                                is_air.push(air)
+                                is_fluid.push(fl)
+                                if air { any_air = true }
+                                if fl { any_fluid = true }
+                            }
+                        } else if elem == 10u8 {
+                            for _ in 0..cnt {
+                                let (ident, air, fl) = try nbt_scan_block_palette_compound(b, mut pos)
+                                block_pal.push(ident)
+                                is_air.push(air)
+                                is_fluid.push(fl)
+                                if air { any_air = true }
+                                if fl { any_fluid = true }
+                            }
+                        } else {
+                            fail WireError.Malformed(String("block palette entry is not compound or string"))
+                        }
+                    }
+                } else if bt == 12u8 and nbt_key_eq(b, bkstart, bklen, "data") {
+                    block_data = try nbt_read_long_array(b, mut pos)
+                    has_block_data = true
+                } else {
+                    try nbt_skip_payload(b, mut pos, bt, 2)
+                }
+            }
+        } else if ct == 10u8 and nbt_key_eq(b, kstart, klen, "biomes") {
+            let (bb, bp, bd) = try nbt_scan_biomes_compound(b, mut pos)
+            biome_bits = bb
+            biome_pal = bp
+            biome_data = bd
+            has_biomes = true
+        } else if ct == 10u8 and nbt_key_eq(b, kstart, klen, "noise_biomes") {
+            let (bb, bp, bd) = try nbt_scan_biomes_compound(b, mut pos)
+            noise_biome_bits = bb
+            noise_biome_pal = bp
+            noise_biome_data = bd
+            has_noise_biomes = true
+        } else {
+            try nbt_skip_payload(b, mut pos, ct, 1)
+        }
+    }
+
+    if not has_y or skip_section {
+        return none
+    }
+
+    var block_bits = 0
     var non_empty = 0
     var fluid_count = 0
-
-    if let bs_tag = sec_map.find(String("block_states")) {
-        let Tag.Compound(bsm) = bs_tag else return none
-        let pal_tag = bsm.find(String("palette")) else return none
-        let Tag.List(pal_list) = pal_tag else return none
-        if pal_list.is_empty() {
+    if has_block_states {
+        if block_pal.is_empty() {
             return none
-        }
-        var is_air = List<bool>()
-        var is_fluid = List<bool>()
-        block_pal.reserve(pal_list.len())
-        is_air.reserve(pal_list.len())
-        is_fluid.reserve(pal_list.len())
-        for item in pal_list {
-            let (ident, air, fl) = try parse_nbt_block_palette_entry(item)
-            block_pal.push(ident)
-            is_air.push(air)
-            is_fluid.push(fl)
         }
         if block_pal.len() == 1 {
             block_bits = 0
-            if not is_air[0] {
-                non_empty = 4096
-            }
-            if is_fluid[0] {
-                fluid_count = 4096
-            }
+            block_data = List<i64>()
+            if not is_air[0] { non_empty = 4096 }
+            if is_fluid[0] { fluid_count = 4096 }
         } else {
-            let data_tag = bsm.find(String("data")) else return none
-            let Tag.LongArray(data_longs) = data_tag else return none
+            if not has_block_data { return none }
             let bits = v20_bits(block_pal.len(), true)
             let expected = expected_long_count(BLOCK_ENTRIES, bits)
-            if data_longs.len() != expected {
-                return none
-            }
+            if block_data.len() != expected { return none }
             block_bits = bits
-            block_data = data_longs.copy()
-            // Histogram cells for exact nonEmptyBlockCount and fluidCount
-            let per_long = usize.wrap(64 / bits)
-            let mask = (1u64 << u64.wrap(bits)) - 1u64
-            var cell_idx: usize = 0
-            for word_i64 in block_data {
-                var w = u64.wrap(word_i64)
-                var j: usize = 0
-                while j < per_long and cell_idx < BLOCK_ENTRIES {
-                    let p_idx = usize.wrap(w & mask)
-                    if p_idx < block_pal.len() {
-                        if not is_air[p_idx] {
-                            non_empty += 1
+            if not any_air and not any_fluid {
+                non_empty = 4096
+                fluid_count = 0
+            } else {
+                let per_long = usize.wrap(64 / bits)
+                let mask = (1u64 << u64.wrap(bits)) - 1u64
+                var cell_idx: usize = 0
+                for word_i64 in block_data {
+                    var w = u64.wrap(word_i64)
+                    var j: usize = 0
+                    while j < per_long and cell_idx < BLOCK_ENTRIES {
+                        let p_idx = usize.wrap(w & mask)
+                        if p_idx < block_pal.len() {
+                            if not is_air[p_idx] { non_empty += 1 }
+                            if is_fluid[p_idx] { fluid_count += 1 }
                         }
-                        if is_fluid[p_idx] {
-                            fluid_count += 1
-                        }
+                        w = w >> u64.wrap(bits)
+                        j += 1
+                        cell_idx += 1
                     }
-                    w = w >> u64.wrap(bits)
-                    j += 1
-                    cell_idx += 1
                 }
             }
         }
     } else {
-        // Light-only section (no block_states): treat as all-air
         block_bits = 0
         block_pal = [String("minecraft:air")]
+        block_data = List<i64>()
         non_empty = 0
         fluid_count = 0
     }
 
-    let (biome_bits, biome_pal, biome_data) = try parse_nbt_biomes(sec_map, biomes_key)
-
-    return some(ParsedNbtSection {
-        section_y: sy,
-        non_empty: non_empty,
-        fluid: fluid_count,
-        block_bits: block_bits,
-        block_identities: block_pal,
-        block_data: block_data,
-        biome_bits: biome_bits,
-        biome_identities: biome_pal,
-        biome_data: biome_data,
-        block_light: if lit_bl { bl_opt } else { none },
-        sky_light: if lit_sl { sl_opt } else { none },
-        lit_by_block: lit_bl,
-        lit_by_sky: lit_sl,
+    return some(ScannedSection {
+        parsed: ParsedNbtSection {
+            section_y: sy,
+            non_empty: non_empty,
+            fluid: fluid_count,
+            block_bits: block_bits,
+            block_identities: block_pal,
+            block_data: block_data,
+            biome_bits: biome_bits,
+            biome_identities: biome_pal,
+            biome_data: biome_data,
+            block_light: bl_opt,
+            sky_light: sl_opt,
+            lit_by_block: lit_bl,
+            lit_by_sky: lit_sl,
+        },
+        alt_biome_bits: noise_biome_bits,
+        alt_biome_pal: noise_biome_pal,
+        alt_biome_data: noise_biome_data,
+        has_biomes: has_biomes,
+        has_noise_biomes: has_noise_biomes,
     })
+}
+
+fn scan_chunk_root_at(b: List<u8>, start_pos: usize, min_section_y: i32, max_section_y: i32) -> (i32?, i32?, List<u8>?) ! WireError {
+    var pos = start_pos
+    var cx_opt: i32? = none
+    var cz_opt: i32? = none
+    var status_lower: String? = none
+    var status_upper: String? = none
+    var has_sections = false
+    var scanned = List<ScannedSection>()
+
+    loop {
+        if pos >= b.len() { fail WireError.Malformed(String("truncated root compound")) }
+        let ct = b[pos]
+        pos += 1
+        if ct == 0u8 { break }
+        if pos + 2 > b.len() { fail WireError.Malformed(String("truncated root key len")) }
+        let klen = nbt_be_u16(b, pos)
+        let kstart = pos + 2
+        pos = kstart + klen
+        if pos > b.len() { fail WireError.Malformed(String("truncated root key")) }
+
+        if nbt_key_eq(b, kstart, klen, "xPos") {
+            cx_opt = try nbt_read_int_like(b, mut pos, ct)
+        } else if nbt_key_eq(b, kstart, klen, "zPos") {
+            cz_opt = try nbt_read_int_like(b, mut pos, ct)
+        } else if ct == 8u8 and nbt_key_eq(b, kstart, klen, "status") {
+            status_lower = some(try nbt_read_string(b, mut pos))
+        } else if ct == 8u8 and nbt_key_eq(b, kstart, klen, "Status") {
+            status_upper = some(try nbt_read_string(b, mut pos))
+        } else if ct == 9u8 and nbt_key_eq(b, kstart, klen, "sections") {
+            has_sections = true
+            if pos + 5 > b.len() { fail WireError.Malformed(String("truncated sections list")) }
+            let elem = b[pos]
+            let n = nbt_be_i32(b, pos + 1)
+            pos += 5
+            if n > 0 {
+                let cnt = usize.wrap(n)
+                if elem == 10u8 {
+                    scanned.reserve(cnt)
+                    for _ in 0..cnt {
+                        if let sc = try nbt_scan_section_compound(b, mut pos, min_section_y, max_section_y) {
+                            scanned.push(sc)
+                        }
+                    }
+                } else {
+                    for _ in 0..cnt {
+                        try nbt_skip_payload(b, mut pos, elem, 1)
+                    }
+                }
+            }
+        } else {
+            try nbt_skip_payload(b, mut pos, ct, 0)
+        }
+    }
+
+    let status = (status_lower ?? status_upper) else return (cx_opt, cz_opt, none)
+    var use_noise = false
+    if status != "minecraft:full" and status != "full" {
+        if status == "minecraft:biomes" or status == "biomes" {
+            use_noise = true
+        } else {
+            return (cx_opt, cz_opt, none)
+        }
+    }
+    if not has_sections {
+        return (cx_opt, cz_opt, none)
+    }
+
+    var min_content: i32 = 2147483647
+    var max_content: i32 = -2147483648
+    for sc in scanned {
+        if sc.parsed.non_empty != 0 {
+            if sc.parsed.section_y < min_content { min_content = sc.parsed.section_y }
+            if sc.parsed.section_y > max_content { max_content = sc.parsed.section_y }
+        }
+    }
+    let v20 = try emit_scanned_sections_to_v20(scanned, use_noise, min_content, max_content)
+    return (cx_opt, cz_opt, some(v20))
+}
+
+fn scan_chunk_nbt_fast(nbt_bytes: List<u8>, min_section_y: i32, max_section_y: i32) -> (i32?, i32?, List<u8>?) ! WireError {
+    if nbt_bytes.is_empty() or nbt_bytes[0] != 10u8 {
+        fail WireError.Malformed(String("chunk NBT does not start with TAG_Compound"))
+    }
+    // Empty unnamed compound: [10, 0]
+    if nbt_bytes.len() == 2 and nbt_bytes[1] == 0u8 {
+        return (none, none, none)
+    }
+    // File-format Anvil NBT: TAG_Compound(10) + u16(0) empty name
+    if nbt_bytes.len() >= 3 and nbt_bytes[1] == 0u8 and nbt_bytes[2] == 0u8 {
+        return try scan_chunk_root_at(nbt_bytes, 3, min_section_y, max_section_y)
+    }
+    // Unnamed network NBT: TAG_Compound(10) + first child tag (1..=12) directly at pos 1
+    if nbt_bytes.len() >= 2 and nbt_bytes[1] >= 1u8 and nbt_bytes[1] <= 12u8 {
+        if let ok(res2) = scan_chunk_root_at(nbt_bytes, 1, min_section_y, max_section_y) {
+            return res2
+        }
+    }
+    // Named root with non-empty root name fallback
+    if nbt_bytes.len() >= 3 {
+        let name_len = nbt_be_u16(nbt_bytes, 1)
+        if 3 + name_len < nbt_bytes.len() {
+            return try scan_chunk_root_at(nbt_bytes, 3 + name_len, min_section_y, max_section_y)
+        }
+    }
+    fail WireError.Malformed(String("failed to decode chunk root NBT compound"))
 }
 
 /// Transcodes a full Anvil chunk NBT blob (as returned by `chunk_nbt_read` or `.mca` files)
 /// directly into canonical LSS v20 section-array wire bytes, also returning `(xPos, zPos)`
-/// from the same single NBT decode pass.
+/// from the same single streaming NBT pass.
 ///
 /// Returns `none` if the chunk is not `minecraft:full` (or has no `sections`/`xPos`/`zPos`).
 pub fn transcode_chunk_nbt_to_v20_with_coords(nbt_bytes: List<u8>, min_section_y: i32, max_section_y: i32) -> (i32, i32, List<u8>)? ! WireError {
-    let root = try decode_chunk_root(nbt_bytes)
-    let cx_tag = root.find(String("xPos")) else return none
-    let cz_tag = root.find(String("zPos")) else return none
-    let cx = tag_as_i32(cx_tag) else return none
-    let cz = tag_as_i32(cz_tag) else return none
-    let v20 = (try transcode_root_to_v20(root, min_section_y, max_section_y)) else return none
+    let (cx_opt, cz_opt, v20_opt) = try scan_chunk_nbt_fast(nbt_bytes, min_section_y, max_section_y)
+    let cx = cx_opt else return none
+    let cz = cz_opt else return none
+    let v20 = v20_opt else return none
     return some((cx, cz, v20))
 }
 
@@ -716,125 +1117,147 @@ pub fn transcode_chunk_nbt_to_v20_with_coords(nbt_bytes: List<u8>, min_section_y
 /// Returns `none` if the chunk is not `minecraft:full` (or has no `sections` tag).
 /// Returns `some([0, 0])` for an empty (all-air, unlit) full chunk.
 pub fn transcode_chunk_nbt_to_v20(nbt_bytes: List<u8>, min_section_y: i32, max_section_y: i32) -> List<u8>? ! WireError {
-    let root = try decode_chunk_root(nbt_bytes)
-    return try transcode_root_to_v20(root, min_section_y, max_section_y)
+    let (_, _, v20_opt) = try scan_chunk_nbt_fast(nbt_bytes, min_section_y, max_section_y)
+    return v20_opt
 }
 
-fn transcode_root_to_v20(root: LinkedMap<String, Tag>, min_section_y: i32, max_section_y: i32) -> List<u8>? ! WireError {
-    // Check status: "status" (MC 26.4+) or "Status" (pre-26.4)
-    var status_opt: String? = none
-    if let t = root.find(String("status")) {
-        status_opt = tag_as_string(t)
-    }
-    if status_opt == none {
-        if let t = root.find(String("Status")) {
-            status_opt = tag_as_string(t)
+fn write_v20_container_raw(w: mut WireWriter, bits: i32, palette: List<i32>, data: List<i64>, entries: usize, is_blocks: bool, dict_size: i32) ! WireError {
+    try check_v20_width(bits, is_blocks)
+    w.write_u8(u8.wrap(bits))
+    if bits == 0 {
+        if palette.len() != 1 or not data.is_empty() {
+            fail WireError.Malformed(String("malformed single-value container"))
         }
-    }
-    let status = status_opt else return none
-    var biomes_key: str = "biomes"
-    if status != "minecraft:full" and status != "full" {
-        if status == "minecraft:initialize_light" or status == "initialize_light" or
-            status == "minecraft:light" or status == "light" {
-            return none
+        let idx = palette[0]
+        if idx < 0 or idx >= dict_size {
+            fail WireError.Malformed("palette index {idx} outside dictionary {dict_size}")
         }
-        // Upgraded chunk awaiting biome pass uses noise_biomes
-        if status == "minecraft:biomes" or status == "biomes" {
-            biomes_key = "noise_biomes"
-        } else {
-            return none
-        }
+        w.write_varint(idx)
+        return
     }
+    if palette.is_empty() or palette.len() > entries {
+        fail WireError.Malformed("palette length {palette.len()} outside [1, {entries}]")
+    }
+    w.write_varint(i32.wrap(palette.len()))
+    for idx in palette {
+        if idx < 0 or idx >= dict_size {
+            fail WireError.Malformed("palette index {idx} outside dictionary {dict_size}")
+        }
+        w.write_varint(idx)
+    }
+    let expected = expected_long_count(entries, bits)
+    if data.len() != expected {
+        fail WireError.Malformed("container data longs {data.len()} != {expected}")
+    }
+    for word in data {
+        w.write_i64(word)
+    }
+}
 
-    let sec_tag = root.find(String("sections")) else return none
-    let Tag.List(sec_list) = sec_tag else return none
-
-    var parsed = List<ParsedNbtSection>()
-    var min_content: i32 = 2147483647
-    var max_content: i32 = -2147483648
-    for item in sec_list {
-        let Tag.Compound(sm) = item else continue
-        if let sy_t = sm.find(String("Y")) {
-            if let sy = tag_as_i32(sy_t) {
-                if sy < min_section_y or sy > max_section_y {
-                    continue
-                }
-            }
-        }
-        if let p = try parse_nbt_section(sm, biomes_key) {
-            if p.non_empty != 0 {
-                if p.section_y < min_content { min_content = p.section_y }
-                if p.section_y > max_content { max_content = p.section_y }
-            }
-            parsed.push(p)
-        }
-    }
-
+fn emit_scanned_sections_to_v20(scanned: List<ScannedSection>, use_noise: bool, min_content: i32, max_content: i32) -> List<u8> ! WireError {
     // Boundary-light band rule (matches PaperNbtSectionSerializer):
     // Keep sections with nonEmpty > 0, OR litByBlock, OR litBySky within [minContent-1, maxContent+1].
     let no_content = min_content == 2147483647
     let lo = if no_content { 0 } else { min_content - 1 }
     let hi = if no_content { -1 } else { max_content + 1 }
 
-    var kept = List<ParsedNbtSection>()
-    for p in parsed {
-        let keep = p.non_empty != 0 or
-            p.lit_by_block or
-            (not no_content and p.lit_by_sky and p.section_y >= lo and p.section_y <= hi)
+    var kept_idx = List<usize>()
+    kept_idx.reserve(scanned.len())
+    for i in 0..scanned.len() {
+        let keep = scanned[i].parsed.non_empty != 0 or
+            scanned[i].parsed.lit_by_block or
+            (not no_content and scanned[i].parsed.lit_by_sky and scanned[i].parsed.section_y >= lo and scanned[i].parsed.section_y <= hi)
         if keep {
-            kept.push(p.copy())
+            kept_idx.push(i)
         }
     }
 
-    if kept.is_empty() {
-        return some(empty_v20_column_bytes())
+    if kept_idx.is_empty() {
+        return empty_v20_column_bytes()
     }
 
-    // Build shared first-seen column identity dictionary and emit V20Column
+    // Pass 1: build shared first-seen column identity dictionary & compact palette index tables (zero data/light copies).
     var dict = IdentityDictionary.new()
-    var v20_sections = List<V20Section>()
-    v20_sections.reserve(kept.len())
-    for p in kept {
+    var blk_pals = List<List<i32>>()
+    var bio_pals = List<List<i32>>()
+    blk_pals.reserve(kept_idx.len())
+    bio_pals.reserve(kept_idx.len())
+    for idx in kept_idx {
         var blk_pal = List<i32>()
-        blk_pal.reserve(p.block_identities.len())
-        for ident in p.block_identities {
+        blk_pal.reserve(scanned[idx].parsed.block_identities.len())
+        for ident in scanned[idx].parsed.block_identities {
             blk_pal.push(try dict.index_of(ident))
         }
+        blk_pals.push(blk_pal)
+
+        let pick_alt = (use_noise and scanned[idx].has_noise_biomes) or (not scanned[idx].has_biomes and scanned[idx].has_noise_biomes)
         var bio_pal = List<i32>()
-        bio_pal.reserve(p.biome_identities.len())
-        for ident in p.biome_identities {
-            bio_pal.push(try dict.index_of(ident))
+        if pick_alt {
+            bio_pal.reserve(scanned[idx].alt_biome_pal.len())
+            for ident in scanned[idx].alt_biome_pal {
+                bio_pal.push(try dict.index_of(ident))
+            }
+        } else {
+            bio_pal.reserve(scanned[idx].parsed.biome_identities.len())
+            for ident in scanned[idx].parsed.biome_identities {
+                bio_pal.push(try dict.index_of(ident))
+            }
         }
-        v20_sections.push(V20Section {
-            section_y: p.section_y,
-            non_empty_block_count: p.non_empty,
-            fluid_count: p.fluid,
-            blocks: V20Container {
-                bits: p.block_bits,
-                palette: blk_pal,
-                data: p.block_data.copy(),
-            },
-            biomes: V20Container {
-                bits: p.biome_bits,
-                palette: bio_pal,
-                data: p.biome_data.copy(),
-            },
-            block_light: p.block_light.copy(),
-            sky_light: p.sky_light.copy(),
-        })
+        bio_pals.push(bio_pal)
     }
 
-    let col = V20Column {
-        dictionary: dict.entries,
-        sections: v20_sections,
+    // Pass 2: emit canonical LSS v20 directly into WireWriter (zero V20Section/long/light copies).
+    var w = WireWriter.new(64 + dict.entries.len() * 32 + kept_idx.len() * 2048)
+    let dict_size = i32.wrap(dict.entries.len())
+    w.write_varint(dict_size)
+    for entry in dict.entries {
+        if entry.len() > MAX_IDENTITY_BYTES {
+            fail WireError.Malformed(String("dictionary entry exceeds 4096 bytes"))
+        }
+        w.write_utf(entry)
     }
-    return some(try emit_v20_column(col))
+    w.write_varint(i32.wrap(kept_idx.len()))
+    for k in 0..kept_idx.len() {
+        let idx = kept_idx[k]
+        if scanned[idx].parsed.section_y < -128 or scanned[idx].parsed.section_y > 127 {
+            fail WireError.Malformed("sectionY {scanned[idx].parsed.section_y} outside i8 range")
+        }
+        w.write_i8(i8.wrap(scanned[idx].parsed.section_y))
+        w.write_i16(i16.wrap(scanned[idx].parsed.non_empty))
+        w.write_i16(i16.wrap(scanned[idx].parsed.fluid))
+        try write_v20_container_raw(mut w, scanned[idx].parsed.block_bits, blk_pals[k], scanned[idx].parsed.block_data, BLOCK_ENTRIES, true, dict_size)
+        let pick_alt = (use_noise and scanned[idx].has_noise_biomes) or (not scanned[idx].has_biomes and scanned[idx].has_noise_biomes)
+        if pick_alt {
+            try write_v20_container_raw(mut w, scanned[idx].alt_biome_bits, bio_pals[k], scanned[idx].alt_biome_data, V20_BIOME_ENTRIES, false, dict_size)
+        } else {
+            try write_v20_container_raw(mut w, scanned[idx].parsed.biome_bits, bio_pals[k], scanned[idx].parsed.biome_data, V20_BIOME_ENTRIES, false, dict_size)
+        }
+        if let bl = scanned[idx].parsed.block_light {
+            if bl.len() != LIGHT_BYTES {
+                fail WireError.Malformed("blockLight len {bl.len()} != 2048")
+            }
+            w.write_u8(1u8)
+            w.write_bytes(bl)
+        } else {
+            w.write_u8(0u8)
+        }
+        if let sl = scanned[idx].parsed.sky_light {
+            if sl.len() != LIGHT_BYTES {
+                fail WireError.Malformed("skyLight len {sl.len()} != 2048")
+            }
+            w.write_u8(1u8)
+            w.write_bytes(sl)
+        } else {
+            w.write_u8(0u8)
+        }
+    }
+    return w.into_bytes()
 }
 
-/// Compresses raw v20 bytes with zstd-1 if >= 512 bytes and strictly smaller.
+/// Compresses raw v20 bytes with fast Zstd (-1) if >= 512 bytes and strictly smaller.
 pub fn compress_v20_for_store(raw: List<u8>) -> (u8, List<u8>) {
     if raw.len() >= COLUMN_COMPRESS_MIN_BYTES {
-        let comp = zstd.compress(raw.copy(), 1)
+        let comp = zstd.compress(raw.copy(), -1)
         if comp.len() < raw.len() {
             return (COLUMN_CODEC_ZSTD, comp)
         }

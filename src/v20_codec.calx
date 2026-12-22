@@ -696,12 +696,31 @@ fn parse_nbt_section(sec_map: LinkedMap<String, Tag>, biomes_key: str) -> Parsed
 }
 
 /// Transcodes a full Anvil chunk NBT blob (as returned by `chunk_nbt_read` or `.mca` files)
+/// directly into canonical LSS v20 section-array wire bytes, also returning `(xPos, zPos)`
+/// from the same single NBT decode pass.
+///
+/// Returns `none` if the chunk is not `minecraft:full` (or has no `sections`/`xPos`/`zPos`).
+pub fn transcode_chunk_nbt_to_v20_with_coords(nbt_bytes: List<u8>, min_section_y: i32, max_section_y: i32) -> (i32, i32, List<u8>)? ! WireError {
+    let root = try decode_chunk_root(nbt_bytes)
+    let cx_tag = root.find(String("xPos")) else return none
+    let cz_tag = root.find(String("zPos")) else return none
+    let cx = tag_as_i32(cx_tag) else return none
+    let cz = tag_as_i32(cz_tag) else return none
+    let v20 = (try transcode_root_to_v20(root, min_section_y, max_section_y)) else return none
+    return some((cx, cz, v20))
+}
+
+/// Transcodes a full Anvil chunk NBT blob (as returned by `chunk_nbt_read` or `.mca` files)
 /// directly into canonical LSS v20 section-array wire bytes.
 ///
 /// Returns `none` if the chunk is not `minecraft:full` (or has no `sections` tag).
 /// Returns `some([0, 0])` for an empty (all-air, unlit) full chunk.
 pub fn transcode_chunk_nbt_to_v20(nbt_bytes: List<u8>, min_section_y: i32, max_section_y: i32) -> List<u8>? ! WireError {
     let root = try decode_chunk_root(nbt_bytes)
+    return try transcode_root_to_v20(root, min_section_y, max_section_y)
+}
+
+fn transcode_root_to_v20(root: LinkedMap<String, Tag>, min_section_y: i32, max_section_y: i32) -> List<u8>? ! WireError {
     // Check status: "status" (MC 26.4+) or "Status" (pre-26.4)
     var status_opt: String? = none
     if let t = root.find(String("status")) {

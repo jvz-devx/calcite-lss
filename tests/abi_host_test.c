@@ -474,7 +474,7 @@ int main(void) {
     assert(mock.cmd_count == 2);
     assert(mock.event_count == 8);
     assert(mock.task_count == 3);
-    assert(mock.sql_count == 2);
+    assert(mock.sql_count == 1);
     assert(mock.config_default_written >= 1);
 
     /* 2. C2S Handshake (v20, caps = VOXEL | ZSTD | MAP_POLICY = 11) in NetCtx */
@@ -520,8 +520,8 @@ int main(void) {
     assert(mock.sent_count == 2);
     assert(strcmp(mock.sent[1].channel, "lss:voxel_column") == 0);
     assert(mock.sent[1].len > 30);
-    /* Verify SQLite upsert + region_stamp upsert were issued */
-    assert(mock.sql_count == 4);
+    /* Verify SQLite lod_columns upsert was issued (single statement per chunk) */
+    assert(mock.sql_count == 2);
     printf("Verified live lss:voxel_column (%zu bytes) + SQLite upsert!\n", mock.sent[1].len);
 
     /* 4. Unload */

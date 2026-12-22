@@ -78,10 +78,10 @@ far_players_min_blocks = 128
 far_players_cadence_ticks = 10
 far_players_send_spectators = false
 cache_on_chunk_load = true
-pregen_tile_size = 5
+pregen_tile_size = 3
 ```
 
-`/lsslod pregen <radius> [dim]` slides a non-overlapping `5x5`-chunk `forceload` window outward in spiral order, caching each loaded chunk into `plugins/lss/plugin.sqlite` and immediately releasing each window when ready (and on `/lsslod pregen stop`).
+`/lsslod pregen <radius> [dim]` slides a non-overlapping `3x3`-chunk `forceload` window outward in spiral order, waits for all chunks in the tile and a FIFO SQLite commit barrier before advancing, and immediately releases each window when done (and on `/lsslod pregen stop`).
 
 ## Building & Testing
 

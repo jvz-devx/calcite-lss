@@ -51,7 +51,6 @@ import calcite.kit.{
     to_bytes,
 }
 import std.bytes.{u64_le}
-import std.nbt.{Tag, decode_any, decode_named}
 import src.protocol.{
     CAPABILITY_FAR_PLAYERS,
     CAPABILITY_ZSTD_COLUMNS,
@@ -99,8 +98,8 @@ import src.protocol.{
     quantize_pos,
     quantize_vel,
 }
-import src.v20_codec.{compress_v20_for_store, prepare_for_client, transcode_chunk_nbt_to_v20}
-import src.wire_bytes.{chebyshev_distance, pack_position, region_coord, spiral_offset, unpack_x, unpack_z}
+import src.v20_codec.{compress_v20_for_store, prepare_for_client, transcode_chunk_nbt_to_v20, transcode_chunk_nbt_to_v20_with_coords}
+import src.wire_bytes.{chebyshev_distance, pack_position, spiral_offset, unpack_x, unpack_z}
 
 const CURRENT_CONN: u64 = 0x0900000000000000
 const SQL_CB_SCHEMA: u32 = 1001
@@ -109,6 +108,7 @@ const SQL_CB_LOOKUP_BATCH: u32 = 1003
 const SQL_CB_REGION_SUMMARY: u32 = 1004
 const SQL_CB_CLEAR_CACHE: u32 = 1005
 const SQL_CB_DIAG_COUNT: u32 = 1006
+const SQL_CB_PREGEN_BARRIER: u32 = 1007
 
 const SQL_LOOKUP_BATCH_LIMIT: usize = 64
 const SCRATCH_CHUNK_LEN: u32 = 65536
@@ -189,8 +189,8 @@ pub struct Config {
     pub far_players_send_spectators: bool = false
     /// Automatically cache loaded chunks into SQLite on chunk_load.
     pub cache_on_chunk_load: bool = true
-    /// Chunk tile width (odd, 1..9, default 5 = 5x5 chunks) for /lsslod pregen sliding window.
-    pub pregen_tile_size: i32 = 5
+    /// Chunk tile width (odd, 1..7, default 3 = 3x3 chunks) for /lsslod pregen sliding window.
+    pub pregen_tile_size: i32 = 3
 }
 
 @permission("lss.use")
@@ -317,12 +317,15 @@ pub struct GlobalState {
     pub pregen_center_x: i32 = 0
     pub pregen_center_z: i32 = 0
     pub pregen_radius: i32 = 0
-    pub pregen_tile_size: i32 = 5
+    pub pregen_tile_size: i32 = 3
     pub pregen_tile_cursor: i64 = 0
     pub pregen_tile_total: i64 = 0
     pub pregen_chunks_done: i64 = 0
     pub pregen_chunks_total: i64 = 0
     pub pregen_inflight: bool = false
+    pub pregen_tx_open: bool = false
+    pub pregen_waiting_sql: bool = false
+    pub pregen_sql_ticks: i32 = 0
     pub pregen_win_x0: i32 = 0
     pub pregen_win_z0: i32 = 0
     pub pregen_win_x1: i32 = 0
@@ -400,16 +403,11 @@ impl Part for NetBridge {
         try ctx.channel_register(String(CHANNEL_FAR_PLAYER_ROSTER), play_mask)
         try ctx.channel_register(String(CHANNEL_FAR_PLAYER_UPDATES), play_mask)
 
-        // Initialize SQLite schema off-tick
+        // Initialize SQLite schema off-tick (single table; region summaries aggregate directly
+        // over the (dim, cx, cz) primary-key range to halve SQLite fsyncs per chunk).
         _ = try sql(
             ctx,
             String("CREATE TABLE IF NOT EXISTS lod_columns (dim TEXT NOT NULL, cx INTEGER NOT NULL, cz INTEGER NOT NULL, ts INTEGER NOT NULL, raw_len INTEGER NOT NULL, codec INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (dim, cx, cz))"),
-            [],
-            SQL_CB_SCHEMA,
-        )
-        _ = try sql(
-            ctx,
-            String("CREATE TABLE IF NOT EXISTS region_stamps (dim TEXT NOT NULL, rx INTEGER NOT NULL, rz INTEGER NOT NULL, max_ts INTEGER NOT NULL, PRIMARY KEY (dim, rx, rz))"),
             [],
             SQL_CB_SCHEMA,
         )
@@ -475,6 +473,40 @@ impl Part for SqlBridge {
         }
 
         if cb == SQL_CB_UPSERT {
+            if scope == 1u64 {
+                let ctx = RegionCtx { token: token }
+                if let ok(r) = result(ctx, op) {
+                    if not r.ok {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: SQLite upsert failed: {r.error}") {}
+                    }
+                }
+            } else if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                if let ok(r) = result(ctx, op) {
+                    if not r.ok {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: SQLite tx failed: {r.error}") {}
+                    }
+                }
+            }
+            return some(0)
+        }
+
+        if cb == SQL_CB_PREGEN_BARRIER {
+            if scope == 2u64 {
+                let ctx = GlobalCtx { token: token }
+                let ok(r) = result(ctx, op) else return some(0)
+                if let ok(gs_val) = GlobalState.of(ctx) {
+                    var gs = gs_val
+                    gs.pregen_waiting_sql = false
+                    gs.pregen_sql_ticks = 0
+                    if r.ok and not r.rows.is_empty() and not r.rows[0].is_empty() {
+                        if let SqlValue.Int(cnt) = r.rows[0][0] {
+                            gs.last_diag_store_rows = cnt
+                        }
+                    }
+                    if let err(_) = gs.put(ctx) {}
+                }
+            }
             return some(0)
         }
 
@@ -582,19 +614,6 @@ fn cache_v20_column_sql(ctx: RegionCtx, dim: String, cx: i32, cz: i32, ts: i64, 
             SqlValue.Int(raw_len),
             SqlValue.Int(i64(codec)),
             SqlValue.Blob(payload),
-        ],
-        SQL_CB_UPSERT,
-    )
-    let rx = region_coord(cx)
-    let rz = region_coord(cz)
-    _ = try sql(
-        ctx,
-        String("INSERT INTO region_stamps(dim, rx, rz, max_ts) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(dim, rx, rz) DO UPDATE SET max_ts = CASE WHEN excluded.max_ts > region_stamps.max_ts THEN excluded.max_ts ELSE region_stamps.max_ts END"),
-        [
-            SqlValue.Text(dim.copy()),
-            SqlValue.Int(i64(rx)),
-            SqlValue.Int(i64(rz)),
-            SqlValue.Int(ts),
         ],
         SQL_CB_UPSERT,
     )
@@ -724,15 +743,19 @@ fn handle_net_payload(ctx: RegionCtx, m: NetPayloadMsg) ! AbiError {
         let max_rx = req.center_tile_x + req.tile_radius
         let min_rz = req.center_tile_z - req.tile_radius
         let max_rz = req.center_tile_z + req.tile_radius
+        let min_cx = i64(min_rx) * 32i64
+        let max_cx = i64(max_rx) * 32i64 + 31i64
+        let min_cz = i64(min_rz) * 32i64
+        let max_cz = i64(max_rz) * 32i64 + 31i64
         let op = match sql(
             ctx,
-            String("SELECT rx, rz, max_ts FROM region_stamps WHERE dim = ?1 AND rx >= ?2 AND rx <= ?3 AND rz >= ?4 AND rz <= ?5"),
+            String("SELECT (CASE WHEN cx >= 0 THEN cx / 32 ELSE (cx - 31) / 32 END) AS rx, (CASE WHEN cz >= 0 THEN cz / 32 ELSE (cz - 31) / 32 END) AS rz, MAX(ts) FROM lod_columns WHERE dim = ?1 AND cx >= ?2 AND cx <= ?3 AND cz >= ?4 AND cz <= ?5 GROUP BY 1, 2"),
             [
                 SqlValue.Text(req.dimension.copy()),
-                SqlValue.Int(i64(min_rx)),
-                SqlValue.Int(i64(max_rx)),
-                SqlValue.Int(i64(min_rz)),
-                SqlValue.Int(i64(max_rz)),
+                SqlValue.Int(min_cx),
+                SqlValue.Int(max_cx),
+                SqlValue.Int(min_cz),
+                SqlValue.Int(max_cz),
             ],
             SQL_CB_REGION_SUMMARY,
         ) {
@@ -1054,30 +1077,14 @@ pub fn on_chunk_load(ctx: RegionCtx, e: Event) ! AbiError {
         return
     }
     let raw_nbt = (try read_chunk_nbt_bytes(ctx, chunk)) else return
-    let (cx, cz) = extract_chunk_coords(raw_nbt.copy()) else return
     let (min_sy, max_sy) = section_y_bounds_for(dim.copy())
-    let ok(some(v20)) = transcode_chunk_nbt_to_v20(raw_nbt, min_sy, max_sy) else return
+    let ok(some((cx, cz, v20))) = transcode_chunk_nbt_to_v20_with_coords(raw_nbt, min_sy, max_sy) else return
     let now_sec = (try ctx.server_now_millis()) / 1000i64
-    if let err(_) = cache_v20_column_sql(ctx, dim, cx, cz, now_sec, v20) {}
-}
-
-fn extract_chunk_coords(nbt_bytes: List<u8>) -> (i32, i32)? {
-    var at: usize = 0
-    let tag = if nbt_bytes.len() >= 3 and nbt_bytes[0] == 10u8 and nbt_bytes[1] == 0u8 and nbt_bytes[2] == 0u8 {
-        match decode_named(nbt_bytes.copy(), mut at) {
-            ok((_, t)) => t,
-            err(_) => return none,
-        }
-    } else {
-        match decode_any(nbt_bytes, mut at) {
-            ok(t) => t,
-            err(_) => return none,
+    if let err(err_sql) = cache_v20_column_sql(ctx, dim, cx, cz, now_sec, v20) {
+        if err_sql.code != STATUS_BUDGET_EXCEEDED {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: cache write failed for ({cx},{cz}) code={err_sql.code}") {}
         }
     }
-    let Tag.Compound(m) = tag else return none
-    let Tag.Int(cx) = m.find(String("xPos")) else return none
-    let Tag.Int(cz) = m.find(String("zPos")) else return none
-    return some((cx, cz))
 }
 
 fn mark_block_dirty(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
@@ -1517,14 +1524,26 @@ fn release_pregen_window(ctx: GlobalCtx, gs: mut GlobalState) {
     gs.pregen_win_ticks = 0
 }
 
+fn commit_pregen_tx(ctx: GlobalCtx, gs: mut GlobalState) {
+    if not gs.pregen_tx_open {
+        return
+    }
+    if let err(_) = sql(ctx, String("COMMIT"), [], SQL_CB_UPSERT) {}
+    gs.pregen_tx_open = false
+}
+
 fn pregen_window_ready(ctx: GlobalCtx, world: World, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
-    let mx = (x0 + x1) / 2
-    let mz = (z0 + z1) / 2
-    if let err(_) = ctx.terrain_top_y(world, x0 * 16, z0 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
-    if let err(_) = ctx.terrain_top_y(world, x1 * 16, z0 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
-    if let err(_) = ctx.terrain_top_y(world, x0 * 16, z1 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
-    if let err(_) = ctx.terrain_top_y(world, x1 * 16, z1 * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
-    if let err(_) = ctx.terrain_top_y(world, mx * 16, mz * 16, HEIGHTMAP_WORLD_SURFACE) { return false }
+    var cz = z0
+    while cz <= z1 {
+        var cx = x0
+        while cx <= x1 {
+            if let err(_) = ctx.terrain_top_y(world, cx * 16, cz * 16, HEIGHTMAP_WORLD_SURFACE) {
+                return false
+            }
+            cx += 1
+        }
+        cz += 1
+    }
     return true
 }
 
@@ -1537,7 +1556,9 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
     let cfg = try Config.get(ctx)
     if not cfg.enabled {
         release_pregen_window(ctx, mut gs)
+        commit_pregen_tx(ctx, mut gs)
         gs.pregen_active = false
+        gs.pregen_waiting_sql = false
         try gs.put(ctx)
         if let err(_) = ctx.log(LOG_LEVEL_WARN, String("lss: pregen paused because enabled=false")) {}
         return
@@ -1546,11 +1567,27 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         ok(w) => w,
         err(e) => {
             release_pregen_window(ctx, mut gs)
+            commit_pregen_tx(ctx, mut gs)
             gs.pregen_active = false
+            gs.pregen_waiting_sql = false
             try gs.put(ctx)
             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; world {gs.pregen_dim} unavailable (code={e.code})") {}
             return
         },
+    }
+
+    // Backpressure: wait for the previous tile's FIFO SQLite barrier before opening the next tile.
+    // This keeps async_sql far below Calcite's 256 in-flight cap (zero dropped rows) and ensures
+    // every completed tile is already durable in plugin.sqlite.
+    if gs.pregen_waiting_sql {
+        gs.pregen_sql_ticks += 1
+        if gs.pregen_sql_ticks < 200 {
+            try gs.put(ctx)
+            return
+        }
+        // Safety valve after 20s so pregen can never deadlock
+        gs.pregen_waiting_sql = false
+        gs.pregen_sql_ticks = 0
     }
 
     if gs.pregen_inflight {
@@ -1564,8 +1601,16 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         }
         let tile_chunks = i64(gs.pregen_win_x1 - gs.pregen_win_x0 + 1) * i64(gs.pregen_win_z1 - gs.pregen_win_z0 + 1)
         release_pregen_window(ctx, mut gs)
+        commit_pregen_tx(ctx, mut gs)
         gs.pregen_chunks_done += tile_chunks
         gs.pregen_tile_cursor += 1i64
+        // Enqueue FIFO SQLite barrier (also refreshes storeRows!) and wait for the tile COMMIT to finish.
+        if let ok(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_PREGEN_BARRIER) {
+            gs.pregen_waiting_sql = true
+            gs.pregen_sql_ticks = 0
+            try gs.put(ctx)
+            return
+        }
     }
 
     // Advance to next non-empty clamped tile
@@ -1591,6 +1636,12 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
             if let err(_) = ctx.log(LOG_LEVEL_WARN, "lss: pregen stopped; console forceload failed (code={e.code}, grant `console` in capabilities.toml if require-trusted-plugins=true)") {}
             return
         }
+        // Batch all chunk_load INSERTs for this tile inside one SQLite transaction (1 commit instead of N fsyncs).
+        if not gs.pregen_tx_open {
+            if let ok(_) = sql(ctx, String("BEGIN IMMEDIATE"), [], SQL_CB_UPSERT) {
+                gs.pregen_tx_open = true
+            }
+        }
         gs.pregen_inflight = true
         gs.pregen_win_x0 = x0
         gs.pregen_win_z0 = z0
@@ -1599,18 +1650,18 @@ pub fn tick_pregen(ctx: GlobalCtx) ! AbiError {
         gs.pregen_win_ticks = 0
     } else {
         gs.pregen_active = false
+        gs.pregen_waiting_sql = false
         gs.pregen_last_log_ms = now_ms
         try gs.put(ctx)
         if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
         let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
         let rate = gs.pregen_chunks_done / elapsed_s.max(1i64)
-        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: {gs.pregen_chunks_done}/{gs.pregen_chunks_total} chunks (r={gs.pregen_radius}) in {elapsed_s}s (~{rate} chunks/s)") {}
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "lss: pregen complete for {gs.pregen_dim}: {gs.pregen_chunks_done}/{gs.pregen_chunks_total} chunks (r={gs.pregen_radius}) in {elapsed_s}s (~{rate} chunks/s, storeRows={gs.last_diag_store_rows})") {}
         return
     }
 
     if now_ms - gs.pregen_last_log_ms >= 10000i64 {
         gs.pregen_last_log_ms = now_ms
-        if let err(_) = sql(ctx, String("SELECT COUNT(*) FROM lod_columns"), [], SQL_CB_DIAG_COUNT) {}
         let pct = if gs.pregen_chunks_total > 0i64 { (gs.pregen_chunks_done * 100i64) / gs.pregen_chunks_total } else { 0i64 }
         let elapsed_s = ((now_ms - gs.pregen_started_ms).max(1000i64)) / 1000i64
         let rate = gs.pregen_chunks_done / elapsed_s.max(1i64)
@@ -1674,7 +1725,10 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
             let total = gs.pregen_chunks_total
             let dim = gs.pregen_dim.copy()
             release_pregen_window(ctx, mut gs)
+            commit_pregen_tx(ctx, mut gs)
             gs.pregen_active = false
+            gs.pregen_waiting_sql = false
+            gs.pregen_sql_ticks = 0
             if let err(e) = gs.put(ctx) {
                 fail Text.plain("LSS pregen stop error: {e.code}")
             }
@@ -1702,7 +1756,7 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
         if let err(e) = ctx.world_by_name(dim.copy()) {
             fail Text.plain("Unknown or unloaded dimension `{dim}` (code={e.code}).")
         }
-        var tile_size = cfg.pregen_tile_size.max(1).min(9)
+        var tile_size = cfg.pregen_tile_size.max(1).min(7)
         if tile_size % 2 == 0 {
             tile_size += 1
         }
@@ -1724,6 +1778,9 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
         gs.pregen_chunks_done = 0i64
         gs.pregen_chunks_total = chunk_total
         gs.pregen_inflight = false
+        gs.pregen_tx_open = false
+        gs.pregen_waiting_sql = false
+        gs.pregen_sql_ticks = 0
         gs.pregen_win_ticks = 0
         gs.pregen_started_ms = now_ms
         gs.pregen_last_log_ms = now_ms
@@ -1746,9 +1803,6 @@ pub fn lsslod(ctx: GlobalCtx, sub: String?, arg1: String?, arg2: String?) -> Tex
     }
     if action == "clearcache" {
         if let err(e) = sql(ctx, String("DELETE FROM lod_columns"), [], SQL_CB_CLEAR_CACHE) {
-            fail Text.plain("LSS clearcache error: {e.code}")
-        }
-        if let err(e) = sql(ctx, String("DELETE FROM region_stamps"), [], SQL_CB_CLEAR_CACHE) {
             fail Text.plain("LSS clearcache error: {e.code}")
         }
         return Text.plain("LSS: queued SQLite LOD cache wipe.")
